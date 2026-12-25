@@ -362,6 +362,12 @@ export default function TranscriptEditor({
   const [activeQueueAssignments, setActiveQueueAssignments] = useState<any[]>([])
   const [validationDepartmentOverride, setValidationDepartmentOverride] = useState(false)
   const customDictCacheRef = useRef<Record<string, string[]>>({})
+  const activeIssueRangeRef = useRef<Range | null>(null)
+  const isJumpingToIssueRef = useRef(false)
+  const [validationSpotlightRects, setValidationSpotlightRects] = useState<
+    Array<{ top: number; left: number; width: number; height: number }>
+  >([])
+  const [validationSpotlightCategory, setValidationSpotlightCategory] = useState<ValidationIssue['category']>('style')
 
   // ── ADMIN LIVE CURSOR / WORD TRACKING STATE ──
   // Workers broadcast their caret position; admins subscribe to see it live (100% silent to workers)
@@ -943,6 +949,7 @@ export default function TranscriptEditor({
         setValidationTimeMs(Math.round(performance.now() - start))
         setHasRunValidation(true)
         setSelectedValidationIssueId(null)
+        clearValidationSpotlight()
       } catch (err) {
         console.error('Editor validation failed:', err)
         setStatusMessage({ type: 'error', text: 'Failed to run transcript validation. Please try again.' })
@@ -968,48 +975,152 @@ export default function TranscriptEditor({
     const editor = editorRef.current
     if (!editor || !issue.foundText) return null
 
-    const target = issue.foundText
+    const target = issue.foundText.replace(/\u00A0/g, ' ')
     const targetLower = target.toLowerCase()
 
-    // Collect text nodes mapped to their offsets inside innerText-like sequence
-    const textNodes: { node: Text; start: number; end: number; text: string }[] = []
-    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, null)
-    let cursor = 0
-    let n = walker.nextNode()
-    while (n) {
-      const txt = n.textContent || ''
-      textNodes.push({ node: n as Text, start: cursor, end: cursor + txt.length, text: txt })
-      cursor += txt.length
-      n = walker.nextNode()
+    // Collect text nodes with line numbers tracking block/br boundaries (matches innerText)
+    type TextEntry = {
+      node: Text
+      lineStart: number
+      start: number
+      end: number
+      text: string
+      normalized: string
     }
-    if (textNodes.length === 0) return null
+    const entries: TextEntry[] = []
+    let currentLine = 1
+    let lastBlock: HTMLElement | null = null
+    let virtualOffset = 0
+    const blockTags = new Set(['div', 'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote'])
 
-    // Estimate expected character index from line/column in innerText
-    const rawLines = (editor.innerText || '').replace(/\r\n/g, '\n').split('\n')
+    const getBlock = (node: Node): HTMLElement => {
+      let cur = node.parentElement
+      while (cur && cur !== editor) {
+        if (blockTags.has(cur.tagName.toLowerCase())) return cur
+        cur = cur.parentElement
+      }
+      return editor
+    }
+
+    const walker = document.createTreeWalker(
+      editor,
+      NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+      {
+        acceptNode(node) {
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const tag = (node as Element).tagName.toLowerCase()
+            if (tag === 'br' || blockTags.has(tag)) return NodeFilter.FILTER_ACCEPT
+            return NodeFilter.FILTER_SKIP
+          }
+          return NodeFilter.FILTER_ACCEPT
+        },
+      }
+    )
+
+    let lastWasBlockStart = true
+    let node = walker.nextNode()
+    while (node) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const tag = (node as Element).tagName.toLowerCase()
+        if (tag === 'br') {
+          currentLine++
+          virtualOffset += 1
+          lastWasBlockStart = true
+        } else if (blockTags.has(tag)) {
+          if (!lastWasBlockStart) {
+            currentLine++
+            virtualOffset += 1
+          }
+          lastBlock = node as HTMLElement
+          lastWasBlockStart = true
+        }
+        node = walker.nextNode()
+        continue
+      }
+
+      const txt = node.textContent || ''
+      if (txt.length > 0) {
+        const blk = getBlock(node)
+        if (lastBlock && blk !== lastBlock && !lastWasBlockStart) {
+          currentLine++
+          virtualOffset += 1
+        }
+        lastBlock = blk
+        lastWasBlockStart = false
+
+        const normalized = txt.replace(/\u00A0/g, ' ')
+        entries.push({
+          node: node as Text,
+          lineStart: currentLine,
+          start: virtualOffset,
+          end: virtualOffset + normalized.length,
+          text: txt,
+          normalized,
+        })
+        virtualOffset += normalized.length
+        const nlCount = (normalized.match(/\n/g) || []).length
+        if (nlCount > 0) currentLine += nlCount
+      }
+      node = walker.nextNode()
+    }
+
+    if (entries.length === 0) return null
+
+    // Build contiguous virtual string aligned with '\n' placeholders for line breaks
+    const charParts: string[] = []
+    let pos = 0
+    for (const entry of entries) {
+      if (entry.start > pos) {
+        charParts.push('\n'.repeat(entry.start - pos))
+        pos = entry.start
+      }
+      charParts.push(entry.normalized)
+      pos = entry.end
+    }
+    const fullNormalized = charParts.join('')
+    const fullLower = fullNormalized.toLowerCase()
+
+    // Estimate expected character index using line/column from validator
+    const virtualLines = fullNormalized.split('\n')
     let expectedOffset = 0
-    if (issue.line > 0 && issue.line <= rawLines.length) {
+    if (issue.line > 0 && issue.line <= virtualLines.length) {
       for (let i = 0; i < issue.line - 1; i++) {
-        expectedOffset += rawLines[i].length
+        expectedOffset += virtualLines[i].length + 1
       }
       expectedOffset += Math.max(0, issue.column - 1)
     }
 
-    // Search all occurrences across full concatenated text nodes and pick the one closest to expectedOffset
-    const fullText = textNodes.map((t) => t.text).join('')
-    const fullLower = fullText.toLowerCase()
+    // Fallback: estimate directly from innerText if line count differs
+    if (expectedOffset <= 0 || expectedOffset > fullNormalized.length) {
+      const innerLines = (editor.innerText || '').replace(/\r\n/g, '\n').split('\n')
+      if (issue.line > 0 && issue.line <= innerLines.length) {
+        expectedOffset = 0
+        for (let i = 0; i < issue.line - 1; i++) {
+          expectedOffset += innerLines[i].length + 1
+        }
+        expectedOffset += Math.max(0, issue.column - 1)
+      }
+    }
+
+    // Find all occurrences and pick the one closest to expectedOffset (preferring exact line match)
     let bestIndex = -1
-    let bestDist = Infinity
+    let bestScore = Infinity
     let searchFrom = 0
     while (searchFrom <= fullLower.length - targetLower.length) {
       const found = fullLower.indexOf(targetLower, searchFrom)
       if (found === -1) break
       const dist = Math.abs(found - expectedOffset)
-      if (dist < bestDist) {
-        bestDist = dist
+      // Prefer exact case match on tie
+      const exactCasePenalty =
+        fullNormalized.substring(found, found + target.length) === target ? 0 : 0.5
+      const score = dist + exactCasePenalty
+      if (score < bestScore) {
+        bestScore = score
         bestIndex = found
       }
       searchFrom = found + 1
     }
+
     if (bestIndex === -1) return null
 
     const endIndex = bestIndex + target.length
@@ -1017,67 +1128,190 @@ export default function TranscriptEditor({
     let startOffset = 0
     let endNode: Text | null = null
     let endOffset = 0
-    for (const tn of textNodes) {
-      if (!startNode && tn.end > bestIndex) {
-        startNode = tn.node
-        startOffset = bestIndex - tn.start
+    for (const entry of entries) {
+      if (!startNode && entry.end > bestIndex && entry.start <= bestIndex) {
+        startNode = entry.node
+        startOffset = bestIndex - entry.start
       }
-      if (tn.end >= endIndex) {
-        endNode = tn.node
-        endOffset = endIndex - tn.start
+      if (!startNode && entry.start >= bestIndex) {
+        startNode = entry.node
+        startOffset = 0
+      }
+      if (entry.end >= endIndex && entry.start < endIndex) {
+        endNode = entry.node
+        endOffset = endIndex - entry.start
         break
       }
     }
     if (!startNode || !endNode) return null
 
     const range = document.createRange()
-    range.setStart(startNode, Math.max(0, startOffset))
-    range.setEnd(endNode, Math.min(endOffset, endNode.textContent?.length || 0))
+    range.setStart(startNode, Math.max(0, Math.min(startOffset, startNode.textContent?.length || 0)))
+    range.setEnd(endNode, Math.max(0, Math.min(endOffset, endNode.textContent?.length || 0)))
     return range
   }, [])
+
+  const updateValidationSpotlightRects = useCallback(() => {
+    const editor = editorRef.current
+    const range = activeIssueRangeRef.current
+    if (!editor || !range || !editor.contains(range.startContainer)) {
+      setValidationSpotlightRects([])
+      return
+    }
+    const wrapper = editor.parentElement
+    if (!wrapper) {
+      setValidationSpotlightRects([])
+      return
+    }
+    const editorRect = editor.getBoundingClientRect()
+    const wrapperRect = wrapper.getBoundingClientRect()
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 0 && r.height > 0
+    )
+    const fallbackRect = range.getBoundingClientRect()
+    const sourceRects =
+      clientRects.length > 0
+        ? clientRects
+        : fallbackRect.width > 0 || fallbackRect.height > 0
+        ? [fallbackRect]
+        : []
+
+    // Only keep rects visible within the editor's scrollable viewport
+    const clipped = sourceRects
+      .filter((r) => r.bottom > editorRect.top && r.top < editorRect.bottom)
+      .map((r) => ({
+        top: r.top - wrapperRect.top,
+        left: r.left - wrapperRect.left,
+        width: Math.max(r.width, 6),
+        height: Math.max(r.height, 14),
+      }))
+    setValidationSpotlightRects(clipped)
+  }, [])
+
+  const clearValidationSpotlight = useCallback(() => {
+    activeIssueRangeRef.current = null
+    setValidationSpotlightRects([])
+  }, [])
+
+  // Keep spotlight aligned when window resizes or editor scrolls
+  useEffect(() => {
+    if (!showValidationDrawer) {
+      clearValidationSpotlight()
+      return
+    }
+    const handleResize = () => updateValidationSpotlightRects()
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [showValidationDrawer, updateValidationSpotlightRects, clearValidationSpotlight])
 
   const handleSelectValidationIssue = useCallback(
     (issue: ValidationIssue) => {
       setSelectedValidationIssueId(issue.id)
+      setValidationSpotlightCategory(issue.category)
       const range = locateIssueRange(issue)
-      if (!range || !editorRef.current) return
+      const editor = editorRef.current
+      if (!range || !editor) {
+        clearValidationSpotlight()
+        setStatusMessage({
+          type: 'info',
+          text: `Could not locate "${issue.foundText}" — click Re-check to refresh issue positions.`,
+        })
+        return
+      }
+
+      activeIssueRangeRef.current = range
+
+      // Suppress floating formatting toolbar during programmatic jump
+      isJumpingToIssueRef.current = true
+      setFloatToolbar(null)
+      setShowFloatHighlightPalette(false)
+
+      // Compute exact vertical target inside the scrollable editor container
+      const rect = range.getBoundingClientRect()
+      const editorRect = editor.getBoundingClientRect()
+      const targetHeight = Math.max(rect.height, 18)
+
+      if (editor.scrollHeight > editor.clientHeight + 2) {
+        const offsetInsideContent = rect.top - editorRect.top + editor.scrollTop
+        const desiredScrollTop = Math.max(
+          0,
+          Math.min(
+            editor.scrollHeight - editor.clientHeight,
+            offsetInsideContent - editor.clientHeight / 2 + targetHeight / 2
+          )
+        )
+        editor.scrollTo({ top: desiredScrollTop, behavior: 'smooth' })
+      } else {
+        // Fallback if the outer page scrolls instead of the editor div
+        const docTop = rect.top + window.scrollY
+        window.scrollTo({
+          top: Math.max(0, docTop - window.innerHeight / 2 + targetHeight / 2),
+          behavior: 'smooth',
+        })
+      }
+
+      // Select the exact text inside the editor without letting focus() override our smooth scroll
       const sel = window.getSelection()
-      if (!sel) return
-      editorRef.current.focus()
-      sel.removeAllRanges()
-      sel.addRange(range)
-      const parentEl =
-        range.startContainer.nodeType === Node.TEXT_NODE
-          ? range.startContainer.parentElement
-          : (range.startContainer as HTMLElement)
-      parentEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      if (sel) {
+        try {
+          editor.focus({ preventScroll: true })
+        } catch {
+          editor.focus()
+        }
+        sel.removeAllRanges()
+        sel.addRange(range)
+      }
+
+      // Immediately update spotlight & keep refreshing briefly while smooth scroll finishes
+      updateValidationSpotlightRects()
+      requestAnimationFrame(() => updateValidationSpotlightRects())
+      setTimeout(() => updateValidationSpotlightRects(), 180)
+      setTimeout(() => updateValidationSpotlightRects(), 420)
+      setTimeout(() => {
+        isJumpingToIssueRef.current = false
+      }, 250)
     },
-    [locateIssueRange]
+    [clearValidationSpotlight, locateIssueRange, updateValidationSpotlightRects]
   )
 
   const handleReplaceValidationIssue = useCallback(
     (issue: ValidationIssue) => {
       const range = locateIssueRange(issue)
-      if (!range || !editorRef.current) {
+      const editor = editorRef.current
+      if (!range || !editor) {
         setStatusMessage({
           type: 'info',
           text: `Could not locate "${issue.foundText}" — click Re-check to refresh issues.`,
         })
         return
       }
+      // Scroll to the match first so the user sees the replacement happen
+      const rect = range.getBoundingClientRect()
+      const editorRect = editor.getBoundingClientRect()
+      if (editor.scrollHeight > editor.clientHeight + 2) {
+        if (rect.top < editorRect.top + 20 || rect.bottom > editorRect.bottom - 20) {
+          const offsetInsideContent = rect.top - editorRect.top + editor.scrollTop
+          editor.scrollTop = Math.max(0, offsetInsideContent - editor.clientHeight / 2)
+        }
+      }
       const sel = window.getSelection()
       if (!sel) return
-      editorRef.current.focus()
+      try {
+        editor.focus({ preventScroll: true })
+      } catch {
+        editor.focus()
+      }
       sel.removeAllRanges()
       sel.addRange(range)
       document.execCommand('insertText', false, issue.suggestedCorrection)
+      clearValidationSpotlight()
       setValidationIssues((prev) => prev.filter((i) => i.id !== issue.id))
       if (selectedValidationIssueId === issue.id) {
         setSelectedValidationIssueId(null)
       }
       handleEditorInput()
     },
-    [locateIssueRange, selectedValidationIssueId]
+    [clearValidationSpotlight, locateIssueRange, selectedValidationIssueId]
   )
 
   const handleIgnoreValidationIssue = useCallback((issueId: string) => {
@@ -1086,8 +1320,9 @@ export default function TranscriptEditor({
     )
     if (selectedValidationIssueId === issueId) {
       setSelectedValidationIssueId(null)
+      clearValidationSpotlight()
     }
-  }, [selectedValidationIssueId])
+  }, [clearValidationSpotlight, selectedValidationIssueId])
 
   const activeValidationIssues = useMemo(
     () => validationIssues.filter((i) => !i.ignored),
@@ -1189,6 +1424,12 @@ export default function TranscriptEditor({
     } catch {}
 
     // Show floating toolbar when text is selected inside the editor
+    if (isJumpingToIssueRef.current) {
+      setFloatToolbar(null)
+      setShowFloatHighlightPalette(false)
+      broadcastWorkerActivityRef.current()
+      return
+    }
     const sel = window.getSelection()
     if (
       sel &&
@@ -1465,6 +1706,7 @@ export default function TranscriptEditor({
       setHasRunValidation(false)
       setValidationFormatMismatch(null)
       setSelectedValidationIssueId(null)
+      clearValidationSpotlight()
       setValidationTimeMs(null)
       fetchSlotsList(effectiveUserId, effectiveRole)
       loadSlotContent(effectiveUserId, effectiveRole, activeSlot)
@@ -1474,6 +1716,9 @@ export default function TranscriptEditor({
   // Fast zero-lag typing handler with immediate local draft persistence and Text Expander
   const localDraftTimerRef = useRef<NodeJS.Timeout | null>(null)
   const handleEditorInput = () => {
+    if (activeIssueRangeRef.current) {
+      clearValidationSpotlight()
+    }
     if (autoSaveStatusRef.current !== 'unsaved') {
       autoSaveStatusRef.current = 'unsaved'
       setAutoSaveStatus('unsaved')
@@ -4622,6 +4867,7 @@ export default function TranscriptEditor({
           onKeyUp={syncSelectionState}
           onMouseUp={syncSelectionState}
           onSelect={syncSelectionState}
+          onScroll={updateValidationSpotlightRects}
           style={{
             fontFamily: getFontFamilyStyle(),
             fontSize: `${fontSize}px`,
@@ -4639,6 +4885,30 @@ export default function TranscriptEditor({
             role === 'admin' && selectedWorkerId !== userId && !isAdminLiveEditing ? 'cursor-default select-text' : ''
           }`}
         />
+
+        {/* ── VALIDATION ISSUE SPOTLIGHT OVERLAY (non-destructive highlight on click) ── */}
+        {validationSpotlightRects.length > 0 &&
+          validationSpotlightRects.map((rect, idx) => {
+            const spotlightStyle =
+              validationSpotlightCategory === 'formatting'
+                ? 'bg-purple-400/35 ring-2 ring-purple-600'
+                : validationSpotlightCategory === 'spelling'
+                ? 'bg-blue-400/35 ring-2 ring-blue-600'
+                : 'bg-amber-300/45 ring-2 ring-amber-500'
+            return (
+              <div
+                key={`val-spot-${selectedValidationIssueId}-${idx}`}
+                className={`pointer-events-none absolute z-20 rounded-[3px] transition-all duration-150 ${spotlightStyle}`}
+                style={{
+                  top: rect.top - 1,
+                  left: rect.left - 2,
+                  width: rect.width + 4,
+                  height: rect.height + 2,
+                  boxShadow: '0 0 0 3px rgba(147, 51, 234, 0.12)',
+                }}
+              />
+            )
+          })}
 
         {/* ── ADMIN LIVE WORD HIGHLIGHT OVERLAY (Visible to worker when Admin is editing) ── */}
         {role === 'worker' && liveAdminCursor && liveAdminCursor.activeWord && (() => {
