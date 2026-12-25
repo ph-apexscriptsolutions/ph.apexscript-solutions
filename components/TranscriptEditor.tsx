@@ -49,6 +49,8 @@ import {
   Radio,
   Sparkles,
   Send,
+  ShieldCheck,
+  AlertCircle,
 } from 'lucide-react'
 import {
   saveAudioToDB,
@@ -59,6 +61,20 @@ import {
   clearAudioPosition,
 } from '@/lib/transcript-audio-storage'
 import { supabase } from '@/utils/supabase/client'
+import {
+  validateTranscript,
+  detectFillerWords,
+  detectTranscriptFormat,
+  type ValidationIssue,
+  type ValidationRule,
+} from '@/utils/transcript-validation'
+import {
+  TRANSCRIPT_FORMAT_OPTIONS,
+  extractTranscriptFormatFromDescription,
+  getTranscriptFormatLabel,
+  normalizeTranscriptFormat,
+  type TranscriptFormatType,
+} from '@/utils/assignment-formatter'
 
 // ── SILENT CARET & WORD TRACKING HELPERS ──
 function getCaretInfo(element: HTMLElement): { caretOffset: number; activeWord: string; wordRange: [number, number] } {
@@ -327,6 +343,25 @@ export default function TranscriptEditor({
   const [submitting, setSubmitting] = useState(false)
   const [submitAutoSelectReason, setSubmitAutoSelectReason] = useState<'none' | 'single' | 'audio' | 'manual'>('none')
   const [clearAfterSubmit, setClearAfterSubmit] = useState(false)
+
+  // ── EMBEDDED TRANSCRIPT VALIDATION ENGINE STATE ──
+  const [showValidationDrawer, setShowValidationDrawer] = useState(false)
+  const [validationRules, setValidationRules] = useState<ValidationRule[]>([])
+  const [validationRulesLoaded, setValidationRulesLoaded] = useState(false)
+  const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([])
+  const [isValidating, setIsValidating] = useState(false)
+  const [hasRunValidation, setHasRunValidation] = useState(false)
+  const [validationTimeMs, setValidationTimeMs] = useState<number | null>(null)
+  const [validationSearchQuery, setValidationSearchQuery] = useState('')
+  const [selectedValidationIssueId, setSelectedValidationIssueId] = useState<string | null>(null)
+  const [validationDepartment, setValidationDepartment] = useState<TranscriptFormatType>('conference')
+  const [validationFormatSource, setValidationFormatSource] = useState<'assignment' | 'content' | 'manual'>('manual')
+  const [validationFormatMismatch, setValidationFormatMismatch] = useState<string | null>(null)
+  const [validationAssignmentId, setValidationAssignmentId] = useState<string>('')
+  const [validationAssignmentOverride, setValidationAssignmentOverride] = useState(false)
+  const [activeQueueAssignments, setActiveQueueAssignments] = useState<any[]>([])
+  const [validationDepartmentOverride, setValidationDepartmentOverride] = useState(false)
+  const customDictCacheRef = useRef<Record<string, string[]>>({})
 
   // ── ADMIN LIVE CURSOR / WORD TRACKING STATE ──
   // Workers broadcast their caret position; admins subscribe to see it live (100% silent to workers)
@@ -679,6 +714,397 @@ export default function TranscriptEditor({
       setLoadingAssignments(false)
     }
   }
+
+  // Load validation rules once (same sources as standalone Transcript Validation Engine)
+  const loadValidationRulesIfNeeded = useCallback(async (): Promise<ValidationRule[]> => {
+    if (validationRulesLoaded && validationRules.length >= 0) {
+      return validationRules
+    }
+    try {
+      const [{ data: transcriptRules, error: transcriptError }, { data: formattingRulesData, error: formattingError }] =
+        await Promise.all([
+          supabase.from('transcript_validation_rules').select('*').eq('enabled', true),
+          supabase.from('formatting_rules').select('*'),
+        ])
+
+      let combined: ValidationRule[] = []
+      if (!transcriptError && transcriptRules) {
+        combined = [
+          ...combined,
+          ...transcriptRules.map((r: any) => ({
+            id: r.id,
+            rule_name: r.rule_name,
+            department: r.department,
+            category: r.category,
+            find: r.find,
+            replace: r.replace,
+            enabled: r.enabled,
+            is_regex: r.is_regex || false,
+            case_sensitive: r.case_sensitive || false,
+          })),
+        ]
+      }
+      if (!formattingError && formattingRulesData) {
+        combined = [
+          ...combined,
+          ...formattingRulesData.map((r: any) => ({
+            id: r.id,
+            rule_name: r.name,
+            department: r.department,
+            category: 'formatting',
+            find: r.pattern,
+            replace: r.replacement || '',
+            enabled: true,
+            is_regex: false,
+          })),
+        ]
+      }
+      setValidationRules(combined)
+      setValidationRulesLoaded(true)
+      return combined
+    } catch (err) {
+      console.error('Failed to load validation rules:', err)
+      setValidationRulesLoaded(true)
+      return []
+    }
+  }, [validationRules, validationRulesLoaded])
+
+  const loadCustomDictionaryForDept = useCallback(async (dept: string): Promise<string[]> => {
+    if (customDictCacheRef.current[dept]) {
+      return customDictCacheRef.current[dept]
+    }
+    try {
+      const { data, error } = await supabase
+        .from('custom_dictionary')
+        .select('term')
+        .eq('enabled', true)
+        .or(`department.eq.all,department.eq.${dept}`)
+      if (error) {
+        return []
+      }
+      const terms = (data as any)?.map((d: { term: string }) => d.term) || []
+      customDictCacheRef.current[dept] = terms
+      return terms
+    } catch {
+      return []
+    }
+  }, [])
+
+  // Silently fetch active assignments on mount/worker change so validator auto-detects assignment type
+  const fetchActiveAssignmentsForValidation = useCallback(async (targetId: string) => {
+    if (!targetId) return []
+    try {
+      const res = await fetch(`/api/production-assignments?workerId=${encodeURIComponent(targetId)}`)
+      const data = await res.json()
+      if (res.ok && Array.isArray(data.assignments)) {
+        const active = data.assignments.filter(
+          (a: any) => a.status === 'pending' || a.status === 'needs_revision'
+        )
+        setActiveQueueAssignments(active)
+        return active
+      }
+    } catch {}
+    return []
+  }, [])
+
+  useEffect(() => {
+    const targetId = effectiveUserId || userId
+    if (targetId) {
+      setValidationAssignmentOverride(false)
+      setValidationDepartmentOverride(false)
+      fetchActiveAssignmentsForValidation(targetId)
+    }
+  }, [effectiveUserId, userId, fetchActiveAssignmentsForValidation])
+
+  // Auto-match active assignment for validation (from loaded audio file or single active assignment)
+  useEffect(() => {
+    if (validationAssignmentOverride) return
+    if (activeQueueAssignments.length === 0) {
+      setValidationAssignmentId('')
+      return
+    }
+    if (activeQueueAssignments.length === 1) {
+      setValidationAssignmentId(String(activeQueueAssignments[0].id))
+      return
+    }
+    if (audioFileName) {
+      const matches = activeQueueAssignments.filter((a: any) => assignmentMatchesAudio(a, audioFileName))
+      if (matches.length === 1) {
+        setValidationAssignmentId(String(matches[0].id))
+        return
+      }
+    }
+    setValidationAssignmentId('')
+  }, [activeQueueAssignments, audioFileName, validationAssignmentOverride])
+
+  // When linked assignment changes, reset manual department override if the assignment defines a transcript type
+  useEffect(() => {
+    if (!validationAssignmentId) return
+    const assignment = activeQueueAssignments.find((a: any) => String(a.id) === validationAssignmentId)
+    const assignedFormat = extractTranscriptFormatFromDescription(assignment?.description)
+    if (assignedFormat && !validationDepartmentOverride) {
+      setValidationDepartment(assignedFormat)
+      setValidationFormatSource('assignment')
+    }
+  }, [validationAssignmentId, activeQueueAssignments, validationDepartmentOverride])
+
+  // Resolve transcript type (Assignment Type -> Content Detection -> Manual Selection) and run validation
+  const runEditorValidation = useCallback(
+    async (options?: {
+      openDrawer?: boolean
+      departmentOverride?: TranscriptFormatType
+      assignmentIdOverride?: string
+    }) => {
+      if (options?.openDrawer !== false) {
+        setShowValidationDrawer(true)
+      }
+      if (!editorRef.current) return
+      const plainText = (editorRef.current.innerText || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .trim()
+
+      if (!plainText) {
+        setValidationIssues([])
+        setValidationFormatMismatch(null)
+        setHasRunValidation(true)
+        setStatusMessage({ type: 'info', text: 'Editor is empty. Paste or type a transcript before validating.' })
+        return
+      }
+
+      setIsValidating(true)
+      setValidationFormatMismatch(null)
+      try {
+        const currentAssignments =
+          activeQueueAssignments.length > 0
+            ? activeQueueAssignments
+            : await fetchActiveAssignmentsForValidation(effectiveUserId || userId)
+
+        const effectiveAssignmentId =
+          options?.assignmentIdOverride !== undefined
+            ? options.assignmentIdOverride
+            : validationAssignmentId
+        const linkedAssignment = currentAssignments.find(
+          (a: any) => String(a.id) === effectiveAssignmentId
+        )
+        const assignedFormat = extractTranscriptFormatFromDescription(linkedAssignment?.description)
+        const detected = detectTranscriptFormat(plainText)
+        const detectedFormat = normalizeTranscriptFormat(detected.format)
+
+        let effectiveDept: TranscriptFormatType = validationDepartment
+        let source: 'assignment' | 'content' | 'manual' = 'manual'
+
+        if (options?.departmentOverride) {
+          effectiveDept = options.departmentOverride
+          source = 'manual'
+        } else if (validationDepartmentOverride && options?.assignmentIdOverride === undefined) {
+          effectiveDept = validationDepartment
+          source = 'manual'
+        } else if (assignedFormat) {
+          effectiveDept = assignedFormat
+          source = 'assignment'
+        } else if (detectedFormat && detected.confidence >= 0.4) {
+          effectiveDept = detectedFormat
+          source = 'content'
+        } else {
+          effectiveDept = validationDepartment
+          source = 'manual'
+        }
+
+        setValidationDepartment(effectiveDept)
+        setValidationFormatSource(source)
+
+        const [rules, dictTerms] = await Promise.all([
+          loadValidationRulesIfNeeded(),
+          loadCustomDictionaryForDept(effectiveDept),
+        ])
+
+        const filteredRules = rules.filter(
+          (rule) => rule.department === 'all' || rule.department === effectiveDept
+        )
+
+        const start = performance.now()
+        const issues = await validateTranscript(plainText, filteredRules, dictTerms, effectiveDept)
+
+        // Check if format mismatch error was returned
+        const mismatchIssue = issues.find((i) => i.id === 'format-mismatch-warning')
+        if (mismatchIssue) {
+          const suggested = normalizeTranscriptFormat(mismatchIssue.suggestedCorrection)
+          setValidationFormatMismatch(suggested || mismatchIssue.suggestedCorrection)
+          setValidationIssues(issues)
+        } else {
+          const effectiveFillerFormat =
+            detected.format === 'unknown' ? effectiveDept : detected.format
+          const fillerIssues = detectFillerWords(plainText, effectiveFillerFormat)
+          setValidationFormatMismatch(null)
+          setValidationIssues([...issues, ...fillerIssues])
+        }
+
+        setValidationTimeMs(Math.round(performance.now() - start))
+        setHasRunValidation(true)
+        setSelectedValidationIssueId(null)
+      } catch (err) {
+        console.error('Editor validation failed:', err)
+        setStatusMessage({ type: 'error', text: 'Failed to run transcript validation. Please try again.' })
+      } finally {
+        setIsValidating(false)
+      }
+    },
+    [
+      activeQueueAssignments,
+      effectiveUserId,
+      fetchActiveAssignmentsForValidation,
+      loadCustomDictionaryForDept,
+      loadValidationRulesIfNeeded,
+      userId,
+      validationAssignmentId,
+      validationDepartment,
+      validationDepartmentOverride,
+    ]
+  )
+
+  // Locate and select an issue directly inside the contentEditable editor (preserving all formatting)
+  const locateIssueRange = useCallback((issue: ValidationIssue): Range | null => {
+    const editor = editorRef.current
+    if (!editor || !issue.foundText) return null
+
+    const target = issue.foundText
+    const targetLower = target.toLowerCase()
+
+    // Collect text nodes mapped to their offsets inside innerText-like sequence
+    const textNodes: { node: Text; start: number; end: number; text: string }[] = []
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, null)
+    let cursor = 0
+    let n = walker.nextNode()
+    while (n) {
+      const txt = n.textContent || ''
+      textNodes.push({ node: n as Text, start: cursor, end: cursor + txt.length, text: txt })
+      cursor += txt.length
+      n = walker.nextNode()
+    }
+    if (textNodes.length === 0) return null
+
+    // Estimate expected character index from line/column in innerText
+    const rawLines = (editor.innerText || '').replace(/\r\n/g, '\n').split('\n')
+    let expectedOffset = 0
+    if (issue.line > 0 && issue.line <= rawLines.length) {
+      for (let i = 0; i < issue.line - 1; i++) {
+        expectedOffset += rawLines[i].length
+      }
+      expectedOffset += Math.max(0, issue.column - 1)
+    }
+
+    // Search all occurrences across full concatenated text nodes and pick the one closest to expectedOffset
+    const fullText = textNodes.map((t) => t.text).join('')
+    const fullLower = fullText.toLowerCase()
+    let bestIndex = -1
+    let bestDist = Infinity
+    let searchFrom = 0
+    while (searchFrom <= fullLower.length - targetLower.length) {
+      const found = fullLower.indexOf(targetLower, searchFrom)
+      if (found === -1) break
+      const dist = Math.abs(found - expectedOffset)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIndex = found
+      }
+      searchFrom = found + 1
+    }
+    if (bestIndex === -1) return null
+
+    const endIndex = bestIndex + target.length
+    let startNode: Text | null = null
+    let startOffset = 0
+    let endNode: Text | null = null
+    let endOffset = 0
+    for (const tn of textNodes) {
+      if (!startNode && tn.end > bestIndex) {
+        startNode = tn.node
+        startOffset = bestIndex - tn.start
+      }
+      if (tn.end >= endIndex) {
+        endNode = tn.node
+        endOffset = endIndex - tn.start
+        break
+      }
+    }
+    if (!startNode || !endNode) return null
+
+    const range = document.createRange()
+    range.setStart(startNode, Math.max(0, startOffset))
+    range.setEnd(endNode, Math.min(endOffset, endNode.textContent?.length || 0))
+    return range
+  }, [])
+
+  const handleSelectValidationIssue = useCallback(
+    (issue: ValidationIssue) => {
+      setSelectedValidationIssueId(issue.id)
+      const range = locateIssueRange(issue)
+      if (!range || !editorRef.current) return
+      const sel = window.getSelection()
+      if (!sel) return
+      editorRef.current.focus()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      const parentEl =
+        range.startContainer.nodeType === Node.TEXT_NODE
+          ? range.startContainer.parentElement
+          : (range.startContainer as HTMLElement)
+      parentEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    },
+    [locateIssueRange]
+  )
+
+  const handleReplaceValidationIssue = useCallback(
+    (issue: ValidationIssue) => {
+      const range = locateIssueRange(issue)
+      if (!range || !editorRef.current) {
+        setStatusMessage({
+          type: 'info',
+          text: `Could not locate "${issue.foundText}" — click Re-check to refresh issues.`,
+        })
+        return
+      }
+      const sel = window.getSelection()
+      if (!sel) return
+      editorRef.current.focus()
+      sel.removeAllRanges()
+      sel.addRange(range)
+      document.execCommand('insertText', false, issue.suggestedCorrection)
+      setValidationIssues((prev) => prev.filter((i) => i.id !== issue.id))
+      if (selectedValidationIssueId === issue.id) {
+        setSelectedValidationIssueId(null)
+      }
+      handleEditorInput()
+    },
+    [locateIssueRange, selectedValidationIssueId]
+  )
+
+  const handleIgnoreValidationIssue = useCallback((issueId: string) => {
+    setValidationIssues((prev) =>
+      prev.map((i) => (i.id === issueId ? { ...i, ignored: true } : i))
+    )
+    if (selectedValidationIssueId === issueId) {
+      setSelectedValidationIssueId(null)
+    }
+  }, [selectedValidationIssueId])
+
+  const activeValidationIssues = useMemo(
+    () => validationIssues.filter((i) => !i.ignored),
+    [validationIssues]
+  )
+
+  const filteredValidationIssues = useMemo(() => {
+    const q = validationSearchQuery.trim().toLowerCase()
+    if (!q) return activeValidationIssues
+    return activeValidationIssues.filter(
+      (issue) =>
+        issue.foundText.toLowerCase().includes(q) ||
+        issue.suggestedCorrection.toLowerCase().includes(q) ||
+        (issue.ruleName || '').toLowerCase().includes(q) ||
+        issue.category.toLowerCase().includes(q)
+    )
+  }, [activeValidationIssues, validationSearchQuery])
 
   // Save Worker Editor Preferences to Supabase and LocalStorage
   const savePreferences = async (newHotkeys = hotkeys, newShortcuts = shortcuts, newFont = font, newFontSize = fontSize) => {
@@ -1035,6 +1461,11 @@ export default function TranscriptEditor({
   // Load when worker or slot changes
   useEffect(() => {
     if (effectiveUserId) {
+      setValidationIssues([])
+      setHasRunValidation(false)
+      setValidationFormatMismatch(null)
+      setSelectedValidationIssueId(null)
+      setValidationTimeMs(null)
       fetchSlotsList(effectiveUserId, effectiveRole)
       loadSlotContent(effectiveUserId, effectiveRole, activeSlot)
     }
@@ -2653,6 +3084,11 @@ export default function TranscriptEditor({
           setWordCount(0)
           setCharCount(0)
           setDoubleSpaceCount(0)
+          setValidationIssues([])
+          setHasRunValidation(false)
+          setValidationFormatMismatch(null)
+          setSelectedValidationIssueId(null)
+          setValidationTimeMs(null)
           autoSaveStatusRef.current = 'idle'
           setAutoSaveStatus('idle')
           try {
@@ -2987,6 +3423,46 @@ export default function TranscriptEditor({
             >
               <Search className="w-3.5 h-3.5 text-purple-300" />
               <span className="hidden sm:inline">Find</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (showValidationDrawer) {
+                  setShowValidationDrawer(false)
+                } else {
+                  runEditorValidation({ openDrawer: true })
+                }
+              }}
+              disabled={isValidating}
+              className={`flex items-center gap-1.5 h-8 px-2.5 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+                showValidationDrawer
+                  ? 'bg-purple-600 text-white border-purple-400'
+                  : hasRunValidation && activeValidationIssues.length > 0
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50 hover:bg-amber-500/30'
+                  : hasRunValidation && activeValidationIssues.length === 0
+                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50 hover:bg-emerald-500/30'
+                  : 'bg-slate-800 hover:bg-slate-700 text-purple-200 border-purple-500/40'
+              }`}
+              title="Check transcript formatting & style rules automatically"
+            >
+              {isValidating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">Validate</span>
+              {hasRunValidation && !isValidating && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
+                    activeValidationIssues.length > 0
+                      ? 'bg-amber-400 text-slate-900'
+                      : 'bg-emerald-400 text-slate-900'
+                  }`}
+                >
+                  {activeValidationIssues.length > 0 ? activeValidationIssues.length : '✓'}
+                </span>
+              )}
             </button>
 
             {/* Admin Live Edit in Focus Bar */}
@@ -3706,6 +4182,49 @@ export default function TranscriptEditor({
                 <span className="hidden sm:inline">{copied ? 'Copied' : 'Copy'}</span>
               </button>
 
+              {/* Built-in Transcript Validator Button */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (showValidationDrawer && !isValidating) {
+                    setShowValidationDrawer(false)
+                  } else {
+                    runEditorValidation({ openDrawer: true })
+                  }
+                }}
+                disabled={wordCount === 0 && !showValidationDrawer}
+                className={`flex items-center gap-1.5 h-8 px-2.5 text-xs font-bold rounded-xl border transition-all shadow-xs cursor-pointer disabled:opacity-40 ${
+                  showValidationDrawer
+                    ? 'bg-purple-600 text-white border-purple-600 shadow-purple-500/20'
+                    : hasRunValidation && activeValidationIssues.length > 0
+                    ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                    : hasRunValidation && activeValidationIssues.length === 0
+                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                    : 'bg-purple-50 hover:bg-purple-100 text-purple-800 border-purple-200'
+                }`}
+                title="Check transcript against style guides & formatting rules (auto-detects assignment type)"
+              >
+                {isValidating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                )}
+                <span>Validate</span>
+                {hasRunValidation && !isValidating && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
+                      showValidationDrawer
+                        ? 'bg-white/20 text-white'
+                        : activeValidationIssues.length > 0
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-emerald-600 text-white'
+                    }`}
+                  >
+                    {activeValidationIssues.length > 0 ? activeValidationIssues.length : '✓'}
+                  </span>
+                )}
+              </button>
+
               {/* Submit / Upload */}
               <button
                 type="button"
@@ -3918,8 +4437,10 @@ export default function TranscriptEditor({
         </div>
       )}
 
+      {/* ── MAIN WORKSPACE: WYSIWYG EDITOR + DOCKED VALIDATION PANEL ── */}
+      <div className="flex-1 min-h-0 flex gap-2.5 overflow-hidden">
       {/* ── HIGH-PERFORMANCE WYSIWYG RICH TEXT EDITOR ── */}
-      <div className="relative flex-1 min-h-0 flex flex-col rounded-2xl border border-zinc-200 bg-white shadow-inner focus-within:border-purple-500 focus-within:ring-2 focus-within:ring-purple-500/20 transition-all overflow-visible">
+      <div className="relative flex-1 min-w-0 min-h-0 flex flex-col rounded-2xl border border-zinc-200 bg-white shadow-inner focus-within:border-purple-500 focus-within:ring-2 focus-within:ring-purple-500/20 transition-all overflow-visible">
         {loading && (
           <div className="absolute inset-0 bg-white/70 backdrop-blur-xs flex items-center justify-center z-20">
             <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
@@ -4184,6 +4705,309 @@ export default function TranscriptEditor({
             </div>
           )
         })()}
+      </div>
+
+      {/* ── DOCKED TRANSCRIPT VALIDATION SIDE PANEL ── */}
+      {showValidationDrawer && (
+        <aside className="w-80 xl:w-96 flex-shrink-0 flex flex-col rounded-2xl border border-purple-200 bg-gradient-to-b from-purple-50/60 via-white to-white shadow-md overflow-hidden min-h-0">
+          {/* Panel Header */}
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-gradient-to-r from-purple-700 to-indigo-700 text-white flex-shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-purple-200 shrink-0" />
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold leading-tight truncate">Transcript Validator</h3>
+                <p className="text-[10px] text-purple-200 leading-tight truncate">
+                  {isValidating
+                    ? 'Checking rules...'
+                    : hasRunValidation
+                    ? `${activeValidationIssues.length} issue${activeValidationIssues.length === 1 ? '' : 's'} found${validationTimeMs !== null ? ` • ${validationTimeMs}ms` : ''}`
+                    : 'Ready to check'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => runEditorValidation({ openDrawer: true })}
+                disabled={isValidating}
+                className="flex items-center gap-1 px-2 py-1 text-[10px] font-bold rounded-lg bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer disabled:opacity-50"
+                title="Re-run validation on current transcript"
+              >
+                <RefreshCw className={`w-3 h-3 ${isValidating ? 'animate-spin' : ''}`} />
+                <span>Re-check</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowValidationDrawer(false)}
+                className="p-1 rounded-lg hover:bg-white/15 text-purple-100 hover:text-white transition-colors cursor-pointer"
+                title="Close validator panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Detected Assignment & Transcript Type Controls */}
+          <div className="px-3 py-2.5 border-b border-purple-100 bg-white space-y-2 flex-shrink-0">
+            {/* Linked Assignment (auto-detected or manually picked) */}
+            {activeQueueAssignments.length > 0 && (
+              <div>
+                <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">
+                  Assignment
+                </label>
+                <select
+                  value={validationAssignmentId}
+                  onChange={(e) => {
+                    const id = e.target.value
+                    setValidationAssignmentId(id)
+                    setValidationAssignmentOverride(true)
+                    setValidationDepartmentOverride(false)
+                    runEditorValidation({ openDrawer: true, assignmentIdOverride: id })
+                  }}
+                  className="w-full text-[11px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-zinc-800 outline-none focus:border-purple-400 focus:ring-2 focus:ring-purple-400/20 font-medium cursor-pointer"
+                >
+                  <option value="">No assignment linked (auto-detect)</option>
+                  {activeQueueAssignments.map((a) => {
+                    const assignedFmt = extractTranscriptFormatFromDescription(a.description)
+                    const fmtSuffix = assignedFmt ? ` [${getTranscriptFormatLabel(assignedFmt)}]` : ''
+                    return (
+                      <option key={a.id} value={String(a.id)}>
+                        {a.filename}{fmtSuffix}
+                      </option>
+                    )
+                  })}
+                </select>
+              </div>
+            )}
+
+            {/* Transcript Type / Ruleset */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">
+                  Transcript Type
+                </label>
+                <span
+                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${
+                    validationFormatSource === 'assignment'
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : validationFormatSource === 'content'
+                      ? 'bg-sky-100 text-sky-700'
+                      : 'bg-zinc-100 text-zinc-600'
+                  }`}
+                >
+                  {validationFormatSource === 'assignment'
+                    ? 'From Assignment'
+                    : validationFormatSource === 'content'
+                    ? 'Auto-Detected'
+                    : 'Manual'}
+                </span>
+              </div>
+              <select
+                value={validationDepartment}
+                onChange={(e) => {
+                  const dept = e.target.value as TranscriptFormatType
+                  setValidationDepartment(dept)
+                  setValidationDepartmentOverride(true)
+                  setValidationFormatSource('manual')
+                  runEditorValidation({ openDrawer: true, departmentOverride: dept })
+                }}
+                className="w-full text-[11px] px-2.5 py-1.5 rounded-lg border border-purple-200 bg-purple-50/40 text-zinc-900 outline-none focus:border-purple-500 focus:ring-2 focus:ring-purple-400/20 font-semibold cursor-pointer"
+              >
+                {TRANSCRIPT_FORMAT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Quick Double Space Row */}
+            {doubleSpaceCount > 0 && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px]">
+                <span className="text-amber-900 font-semibold">
+                  {doubleSpaceCount} double space{doubleSpaceCount > 1 ? 's' : ''} found
+                </span>
+                <button
+                  type="button"
+                  onClick={fixAllDoubleSpaces}
+                  className="px-2 py-0.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold transition-colors cursor-pointer"
+                >
+                  Fix All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Format Mismatch Warning */}
+          {validationFormatMismatch && !isValidating && (
+            <div className="mx-3 mt-2.5 p-3 rounded-xl bg-red-50 border border-red-200 text-xs space-y-2 flex-shrink-0">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-red-800 text-[11px]">Format Mismatch Detected</p>
+                  <p className="text-[11px] text-red-700 mt-0.5 leading-snug">
+                    This transcript looks like <strong>{getTranscriptFormatLabel(validationFormatMismatch) || validationFormatMismatch}</strong>, not <strong>{getTranscriptFormatLabel(validationDepartment)}</strong>.
+                  </p>
+                </div>
+              </div>
+              {normalizeTranscriptFormat(validationFormatMismatch) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = normalizeTranscriptFormat(validationFormatMismatch)!
+                    setValidationDepartment(target)
+                    setValidationDepartmentOverride(true)
+                    setValidationFormatSource('manual')
+                    runEditorValidation({ openDrawer: true, departmentOverride: target })
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                >
+                  Switch to {getTranscriptFormatLabel(validationFormatMismatch)} &amp; Re-check
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Summary Counts & Search */}
+          {!isValidating && hasRunValidation && !validationFormatMismatch && activeValidationIssues.length > 0 && (
+            <div className="px-3 pt-2.5 pb-1.5 space-y-2 flex-shrink-0">
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                <div className="rounded-lg bg-yellow-50 border border-yellow-200 py-1">
+                  <div className="text-[9px] font-bold text-yellow-700 uppercase">Style</div>
+                  <div className="text-xs font-black text-yellow-800">
+                    {activeValidationIssues.filter((i) => i.category === 'style').length}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-purple-50 border border-purple-200 py-1">
+                  <div className="text-[9px] font-bold text-purple-700 uppercase">Format</div>
+                  <div className="text-xs font-black text-purple-800">
+                    {activeValidationIssues.filter((i) => i.category === 'formatting').length}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-blue-50 border border-blue-200 py-1">
+                  <div className="text-[9px] font-bold text-blue-700 uppercase">Spelling</div>
+                  <div className="text-xs font-black text-blue-800">
+                    {activeValidationIssues.filter((i) => i.category === 'spelling').length}
+                  </div>
+                </div>
+              </div>
+              <div className="relative">
+                <Search className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="text"
+                  value={validationSearchQuery}
+                  onChange={(e) => setValidationSearchQuery(e.target.value)}
+                  placeholder="Filter issues..."
+                  className="w-full pl-7 pr-2.5 py-1 text-[11px] rounded-lg border border-slate-200 bg-white outline-none focus:border-purple-400 focus:ring-1 focus:ring-purple-400/30"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Issues List */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
+            {isValidating ? (
+              <div className="flex flex-col items-center justify-center py-12 text-center space-y-2">
+                <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
+                <p className="text-xs font-semibold text-purple-900">Scanning transcript...</p>
+                <p className="text-[10px] text-zinc-500">Applying style rules, formatting, &amp; dictionary</p>
+              </div>
+            ) : !hasRunValidation ? (
+              <div className="flex flex-col items-center justify-center py-10 text-center space-y-2.5">
+                <ShieldCheck className="w-8 h-8 text-purple-400" />
+                <p className="text-xs font-semibold text-zinc-700">Click Re-check to scan this transcript</p>
+              </div>
+            ) : activeValidationIssues.length === 0 && !validationFormatMismatch ? (
+              <div className="flex flex-col items-center justify-center py-10 text-center space-y-2">
+                <div className="w-10 h-10 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center">
+                  <Check className="w-5 h-5" />
+                </div>
+                <p className="text-xs font-bold text-emerald-800">No Issues Found!</p>
+                <p className="text-[11px] text-zinc-500">
+                  Checked against <strong>{getTranscriptFormatLabel(validationDepartment)}</strong> rules.
+                </p>
+              </div>
+            ) : filteredValidationIssues.length === 0 && !validationFormatMismatch ? (
+              <p className="text-[11px] text-zinc-500 text-center py-6">No issues match &ldquo;{validationSearchQuery}&rdquo;.</p>
+            ) : (
+              !validationFormatMismatch &&
+              filteredValidationIssues.map((issue) => {
+                const isSelected = selectedValidationIssueId === issue.id
+                const badgeClass =
+                  issue.category === 'formatting'
+                    ? 'bg-purple-100 text-purple-700 border-purple-200'
+                    : issue.category === 'spelling'
+                    ? 'bg-blue-100 text-blue-700 border-blue-200'
+                    : 'bg-yellow-100 text-yellow-800 border-yellow-200'
+                const canAutoReplace =
+                  issue.ruleName !== 'Repeated Words' &&
+                  issue.ruleName !== 'Filler Check' &&
+                  issue.id !== 'format-mismatch-warning'
+
+                return (
+                  <div
+                    key={issue.id}
+                    onClick={() => handleSelectValidationIssue(issue)}
+                    className={`rounded-xl border p-2.5 text-[11px] space-y-1.5 transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-purple-50 border-purple-400 ring-1 ring-purple-300 shadow-xs'
+                        : 'bg-white border-slate-200 hover:border-purple-300 hover:bg-purple-50/30'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className={`px-1.5 py-0.5 rounded-md border text-[9px] font-bold uppercase ${badgeClass}`}>
+                        {issue.ruleName || issue.category}
+                      </span>
+                      <span className="text-[9px] font-mono text-zinc-400">
+                        L{issue.line}:C{issue.column}
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-zinc-500 font-medium">Found:</span>
+                        <span className="font-mono text-[10px] bg-red-50 text-red-700 border border-red-200 rounded px-1.5 py-0.5 break-all">
+                          {issue.foundText}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-zinc-500 font-medium">Suggested:</span>
+                        <span className="font-mono text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 rounded px-1.5 py-0.5 break-all">
+                          {issue.suggestedCorrection}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      {canAutoReplace && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleReplaceValidationIssue(issue)
+                          }}
+                          className="px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold transition-colors cursor-pointer"
+                        >
+                          Replace
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleIgnoreValidationIssue(issue.id)
+                        }}
+                        className="px-2 py-1 rounded-md bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-[10px] font-semibold transition-colors cursor-pointer"
+                      >
+                        Ignore
+                      </button>
+                      <span className="ml-auto text-[9px] text-zinc-400">Click to locate</span>
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </aside>
+      )}
       </div>
 
       {/* ── CSS for Instant Paragraph Spacing Normalization & Double Space Highlighting ── */}
@@ -4592,6 +5416,48 @@ export default function TranscriptEditor({
                   <span className={`font-semibold ${doubleSpaceCount === 0 ? 'text-emerald-700' : 'text-amber-700'}`}>
                     {doubleSpaceCount === 0 ? 'Clean (0 detected)' : `${doubleSpaceCount} uncleaned`}
                   </span>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-600 flex items-center gap-1.5">
+                    {hasRunValidation && activeValidationIssues.length === 0 && !validationFormatMismatch ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : hasRunValidation ? (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-500" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-purple-500" />
+                    )}
+                    Format &amp; Style Check
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`font-semibold ${
+                        hasRunValidation && activeValidationIssues.length === 0 && !validationFormatMismatch
+                          ? 'text-emerald-700'
+                          : hasRunValidation
+                          ? 'text-amber-700'
+                          : 'text-zinc-500'
+                      }`}
+                    >
+                      {!hasRunValidation
+                        ? 'Not checked'
+                        : validationFormatMismatch
+                        ? 'Format mismatch'
+                        : activeValidationIssues.length === 0
+                        ? 'Clean (0 issues)'
+                        : `${activeValidationIssues.length} issue${activeValidationIssues.length === 1 ? '' : 's'}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSubmitModal(false)
+                        runEditorValidation({ openDrawer: true })
+                      }}
+                      className="text-[10px] font-bold text-purple-700 hover:underline cursor-pointer"
+                    >
+                      {hasRunValidation ? 'Review' : 'Check Now'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between">

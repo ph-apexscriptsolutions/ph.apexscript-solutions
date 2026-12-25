@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
-import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription } from '@/utils/assignment-formatter'
+import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription, ensureTranscriptFormatInDescription, normalizeTranscriptFormat } from '@/utils/assignment-formatter'
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -12,7 +12,7 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json()
-    const { assignmentId, status, filename, dueTime, description, isPriority, assignmentType } = body
+    const { assignmentId, status, filename, dueTime, description, isPriority, assignmentType, transcriptFormat } = body
 
     if (!assignmentId) {
       return NextResponse.json({ error: 'Missing assignmentId' }, { status: 400 })
@@ -43,7 +43,7 @@ export async function POST(request: Request) {
       }
     }
 
-    if (typeof description !== 'undefined' || typeof assignmentType !== 'undefined') {
+    if (typeof description !== 'undefined' || typeof assignmentType !== 'undefined' || typeof transcriptFormat !== 'undefined') {
       let descToFormat = typeof description !== 'undefined' ? description : (existingAssignment?.description || '')
       if (descToFormat && isRawAssignmentSequence(descToFormat)) {
         const parsed = parseAndFormatAssignment(descToFormat, { defaultAssignmentType: resolvedAssignmentType })
@@ -69,13 +69,17 @@ export async function POST(request: Request) {
       if (resolvedAssignmentType) {
         descToFormat = ensureAssignmentTypeInDescription(descToFormat || '', resolvedAssignmentType)
       }
+      if (typeof transcriptFormat !== 'undefined') {
+        const normalizedFormat = normalizeTranscriptFormat(transcriptFormat)
+        descToFormat = ensureTranscriptFormatInDescription(descToFormat || '', normalizedFormat || '')
+      }
       updates.description = descToFormat
     }
 
     if (typeof isPriority !== 'undefined') updates.is_priority = Boolean(isPriority)
 
     // Always update description_updated_at timestamp whenever assignment details are edited
-    if (typeof filename !== 'undefined' || typeof description !== 'undefined' || typeof dueTime !== 'undefined' || typeof assignmentType !== 'undefined') {
+    if (typeof filename !== 'undefined' || typeof description !== 'undefined' || typeof dueTime !== 'undefined' || typeof assignmentType !== 'undefined' || typeof transcriptFormat !== 'undefined') {
       updates.description_updated_at = new Date().toISOString()
     }
 

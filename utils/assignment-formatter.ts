@@ -13,6 +13,46 @@
  * and the exact relative order of lines.
  */
 
+export type TranscriptFormatType =
+  | 'conference'
+  | 'senate'
+  | 'academics'
+  | 'broadcast'
+  | 'podcast'
+  | 'medical'
+
+export const TRANSCRIPT_FORMAT_OPTIONS: Array<{
+  value: TranscriptFormatType
+  label: string
+  shortLabel: string
+}> = [
+  { value: 'conference', label: 'Conference / Earnings Call', shortLabel: 'Conference' },
+  { value: 'senate', label: 'Senate Hearing / Political', shortLabel: 'Senate / Political' },
+  { value: 'academics', label: 'Academics', shortLabel: 'Academics' },
+  { value: 'broadcast', label: 'Broadcast', shortLabel: 'Broadcast' },
+  { value: 'podcast', label: 'Podcast', shortLabel: 'Podcast' },
+  { value: 'medical', label: 'Medical', shortLabel: 'Medical' },
+]
+
+export function normalizeTranscriptFormat(raw?: string | null): TranscriptFormatType | undefined {
+  if (!raw) return undefined
+  const s = raw.replace(/<[^>]*>/g, '').trim().toLowerCase()
+  if (!s) return undefined
+  if (s === 'conference' || s.includes('conference') || s.includes('earnings')) return 'conference'
+  if (s === 'senate' || s.includes('senate') || s.includes('political') || s.includes('hearing')) return 'senate'
+  if (s === 'academics' || s.includes('academic')) return 'academics'
+  if (s === 'broadcast' || s.includes('broadcast')) return 'broadcast'
+  if (s === 'podcast' || s.includes('podcast')) return 'podcast'
+  if (s === 'medical' || s.includes('medical')) return 'medical'
+  return undefined
+}
+
+export function getTranscriptFormatLabel(format?: string | null): string {
+  const normalized = normalizeTranscriptFormat(format)
+  if (!normalized) return ''
+  return TRANSCRIPT_FORMAT_OPTIONS.find((opt) => opt.value === normalized)?.label || normalized
+}
+
 export interface ParsedAssignment {
   isAssignment: boolean
   code?: string
@@ -22,6 +62,7 @@ export interface ParsedAssignment {
   topic?: string
   due?: string
   assignmentType?: 'Sameday Assignment' | 'Overnight Assignment' | string
+  transcriptFormat?: TranscriptFormatType
   formattedHtml: string
   formattedText: string
   extraLines?: string[]
@@ -45,7 +86,7 @@ const CUSTOM_NOTE_PREFIX_REGEX =
  */
 export function isAlreadyFormattedAssignment(input: string): boolean {
   if (!input) return false
-  return /<(?:b|strong)>\s*(?:Code|Company|Duration|Audio\s*Availability|Audio\s*Avail|Audio|Topic|Due|Assignment\s*Type|Shift)\s*:\s*<\/(?:b|strong)>/i.test(
+  return /<(?:b|strong)>\s*(?:Code|Company|Duration|Audio\s*Availability|Audio\s*Avail|Audio|Topic|Due|Assignment\s*Type|Shift|Transcript\s*Type|Transcript\s*Format|Format)\s*:\s*<\/(?:b|strong)>/i.test(
     input
   )
 }
@@ -126,7 +167,7 @@ export function matchExistingLabel(line: string): { labelKey: string; value: str
   const cleaned = line.replace(/^<(?:div|p)[^>]*>|<\/(?:div|p)>$/gi, '').trim()
 
   const match = cleaned.match(
-    /^(?:<[^>]+>)*\s*(?:<b>|<strong>)?\s*(code|company|duration|audio\s*availability|audio\s*avail|audio|topic|due|assignment\s*type|shift)\s*:\s*(?:<\/b>|<\/strong>)?\s*(.*)$/i
+    /^(?:<[^>]+>)*\s*(?:<b>|<strong>)?\s*(code|company|duration|audio\s*availability|audio\s*avail|audio|topic|due|assignment\s*type|shift|transcript\s*type|transcript\s*format|format)\s*:\s*(?:<\/b>|<\/strong>)?\s*(.*)$/i
   )
   if (!match) return null
 
@@ -139,6 +180,7 @@ export function matchExistingLabel(line: string): { labelKey: string; value: str
   else if (rawKey === 'topic') normalizedKey = 'Topic'
   else if (rawKey === 'due') normalizedKey = 'Due'
   else if (rawKey === 'assignment type' || rawKey === 'shift') normalizedKey = 'Assignment Type'
+  else if (rawKey === 'transcript type' || rawKey === 'transcript format' || rawKey === 'format') normalizedKey = 'Transcript Type'
 
   let val = match[2].trim()
   val = val
@@ -163,6 +205,7 @@ export function extractAssignmentFields(input: string): {
   topic?: string
   due?: string
   assignmentType?: string
+  transcriptFormat?: TranscriptFormatType
 } {
   if (!input) return {}
   const lines = extractLines(input, true, false)
@@ -203,6 +246,8 @@ export function extractAssignmentFields(input: string): {
     }
   }
 
+  const transcriptFormat = normalizeTranscriptFormat(values['Transcript Type'])
+
   return {
     code: values['Code'],
     company: values['Company'],
@@ -211,6 +256,7 @@ export function extractAssignmentFields(input: string): {
     topic: values['Topic'],
     due: values['Due'],
     assignmentType,
+    transcriptFormat,
   }
 }
 
@@ -389,10 +435,64 @@ export function parseAndFormatAssignment(
     topic: values['Topic'],
     due: values['Due'],
     assignmentType: values['Assignment Type'] || undefined,
+    transcriptFormat: normalizeTranscriptFormat(values['Transcript Type']),
     formattedHtml: formattedHtmlParts.join(''),
     formattedText: formattedTextParts.join('\n'),
     extraLines,
   }
+}
+
+/**
+ * Extracts the stored Transcript Type (conference, senate, academics, broadcast, podcast, medical)
+ * from an assignment description HTML or plain text.
+ */
+export function extractTranscriptFormatFromDescription(input?: string | null): TranscriptFormatType | undefined {
+  if (!input) return undefined
+  const fields = extractAssignmentFields(input)
+  if (fields.transcriptFormat) return fields.transcriptFormat
+  const plain = input.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
+  const match = plain.match(/(?:Transcript\s*Type|Transcript\s*Format|Format)\s*:\s*([^\n;|<]+)/i)
+  if (match && match[1]) {
+    return normalizeTranscriptFormat(match[1])
+  }
+  return undefined
+}
+
+/**
+ * Ensures the description HTML contains (or removes) the specified Transcript Type.
+ */
+export function ensureTranscriptFormatInDescription(
+  input: string,
+  transcriptFormat?: string | null
+): string {
+  const existingLabeledDivRegex = /<div[^>]*>\s*(?:<b>|<strong>)?\s*(?:Transcript\s*Type|Transcript\s*Format)\s*:\s*(?:<\/b>|<\/strong>)?\s*[^<]*<\/div>/gi
+  const inlineLabeledRegex = /(?:<b>|<strong>)\s*(?:Transcript\s*Type|Transcript\s*Format)\s*:\s*(?:<\/b>|<\/strong>)\s*[^<\n]*/gi
+
+  const normalized = normalizeTranscriptFormat(transcriptFormat)
+  if (!normalized) {
+    if (!input) return ''
+    return input
+      .replace(existingLabeledDivRegex, '')
+      .replace(inlineLabeledRegex, '')
+      .trim()
+  }
+
+  const label = getTranscriptFormatLabel(normalized)
+  const replacementLine = `<div><b>Transcript Type:</b> ${label}</div>`
+
+  if (!input || !input.trim()) {
+    return replacementLine
+  }
+
+  if (existingLabeledDivRegex.test(input)) {
+    return input.replace(existingLabeledDivRegex, replacementLine)
+  }
+
+  if (inlineLabeledRegex.test(input)) {
+    return input.replace(inlineLabeledRegex, `<b>Transcript Type:</b> ${label}`)
+  }
+
+  return `${input.trim()}${replacementLine}`
 }
 
 /**

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { getSupabaseServerClient } from '@/utils/supabase/server'
 import nodemailer from 'nodemailer'
-import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription } from '@/utils/assignment-formatter'
+import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription, ensureTranscriptFormatInDescription, normalizeTranscriptFormat, getTranscriptFormatLabel } from '@/utils/assignment-formatter'
 
 // Initialize Nodemailer transporter with Gmail
 const transporter = process.env.EMAIL_USER && process.env.EMAIL_PASS 
@@ -48,7 +48,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     const body = await request.json()
-    const { workerId, filename, dueTime, description, attachmentUrl, isPriority, assignmentType } = body
+    const { workerId, filename, dueTime, description, attachmentUrl, isPriority, assignmentType, transcriptFormat } = body
 
     if (!workerId || !filename) {
       return NextResponse.json({ error: 'Missing workerId or filename' }, { status: 400 })
@@ -61,6 +61,9 @@ export async function POST(request: Request) {
         : /overnight\s*assignment/i.test(description || '')
           ? 'Overnight Assignment'
           : 'Sameday Assignment'
+
+    // Resolve transcript format type (conference, senate, academics, broadcast, podcast, medical)
+    let resolvedTranscriptFormat = normalizeTranscriptFormat(transcriptFormat)
 
     let finalDescription = description || null
     let formattedDueTime = dueTime || null
@@ -75,6 +78,9 @@ export async function POST(request: Request) {
         if (parsed.assignmentType === 'Overnight Assignment' || parsed.assignmentType === 'Sameday Assignment') {
           resolvedAssignmentType = parsed.assignmentType
         }
+        if (!resolvedTranscriptFormat && parsed.transcriptFormat) {
+          resolvedTranscriptFormat = parsed.transcriptFormat
+        }
       }
     } else if (finalDescription && !formattedDueTime) {
       const extracted = extractAssignmentFields(finalDescription)
@@ -84,10 +90,22 @@ export async function POST(request: Request) {
       if (extracted.assignmentType === 'Overnight Assignment' || extracted.assignmentType === 'Sameday Assignment') {
         resolvedAssignmentType = extracted.assignmentType
       }
+      if (!resolvedTranscriptFormat && extracted.transcriptFormat) {
+        resolvedTranscriptFormat = extracted.transcriptFormat
+      }
+    } else if (finalDescription && !resolvedTranscriptFormat) {
+      const extracted = extractAssignmentFields(finalDescription)
+      if (extracted.transcriptFormat) {
+        resolvedTranscriptFormat = extracted.transcriptFormat
+      }
     }
 
     // Ensure finalDescription includes the resolved Assignment Type
     finalDescription = ensureAssignmentTypeInDescription(finalDescription || '', resolvedAssignmentType)
+    // Ensure finalDescription includes the resolved Transcript Type if specified
+    if (resolvedTranscriptFormat) {
+      finalDescription = ensureTranscriptFormatInDescription(finalDescription, resolvedTranscriptFormat)
+    }
 
     const supabase = getSupabaseServerClient(true)
 
@@ -174,6 +192,11 @@ export async function POST(request: Request) {
                       <td style="padding: 6px 0; color: #64748b; font-weight: 600; width: 140px;">Assignment Type:</td>
                       <td style="padding: 6px 0; color: #0f172a; font-weight: 700;">${typeBadgeText}</td>
                     </tr>
+                    ${resolvedTranscriptFormat ? `
+                    <tr>
+                      <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Transcript Type:</td>
+                      <td style="padding: 6px 0; color: #6d28d9; font-weight: 700;">${getTranscriptFormatLabel(resolvedTranscriptFormat)}</td>
+                    </tr>` : ''}
                     <tr>
                       <td style="padding: 6px 0; color: #64748b; font-weight: 600;">Filename:</td>
                       <td style="padding: 6px 0; color: #0f172a; font-weight: 700; font-family: monospace;">${filename}</td>

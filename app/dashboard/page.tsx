@@ -13,7 +13,7 @@ import RevisionRequestModal from '@/components/revision-request-modal'
 import { DashboardCardStyleModal } from '@/components/dashboard-card-style-modal'
 import FormatAssistantModal from '@/components/format-assistant-modal'
 import AIStyleGuidelinesAdminModal from '@/components/ai-style-guidelines-admin-modal'
-import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription } from '@/utils/assignment-formatter'
+import { parseAndFormatAssignment, isRawAssignmentSequence, extractAssignmentFields, ensureAssignmentTypeInDescription, ensureTranscriptFormatInDescription, extractTranscriptFormatFromDescription, TRANSCRIPT_FORMAT_OPTIONS, type TranscriptFormatType } from '@/utils/assignment-formatter'
 
 const getDepartmentIcon = (department: string) => {
   const dept = department.toLowerCase()
@@ -797,6 +797,7 @@ export default function DashboardPage() {
   const [newAssignmentFilename, setNewAssignmentFilename] = useState("")
   const [newAssignmentDescription, setNewAssignmentDescription] = useState("")
   const [newAssignmentType, setNewAssignmentType] = useState<'Sameday Assignment' | 'Overnight Assignment'>('Sameday Assignment')
+  const [newAssignmentTranscriptFormat, setNewAssignmentTranscriptFormat] = useState<TranscriptFormatType | ''>('')
   const [isAddingAssignment, setIsAddingAssignment] = useState(false)
   const [newAssignmentAttachment, setNewAssignmentAttachment] = useState<File | null>(null)
   const [isUploadingAttachment, setIsUploadingAttachment] = useState(false)
@@ -1272,6 +1273,7 @@ export default function DashboardPage() {
         } else if (/sameday\s*assignment|same\s*day\s*assignment/i.test(assignment.description)) {
           setNewAssignmentType('Sameday Assignment')
         }
+        setNewAssignmentTranscriptFormat(extractTranscriptFormatFromDescription(assignment.description) || '')
       } else if (newAssignmentDescription) {
         assignmentEditorRef.innerHTML = newAssignmentDescription
       }
@@ -3695,7 +3697,20 @@ export default function DashboardPage() {
   const handleAssignmentTypeChange = (type: 'Sameday Assignment' | 'Overnight Assignment') => {
     setNewAssignmentType(type)
     const currentDesc = assignmentEditorRef?.innerHTML || newAssignmentDescription || ''
-    const updatedDesc = ensureAssignmentTypeInDescription(currentDesc, type)
+    let updatedDesc = ensureAssignmentTypeInDescription(currentDesc, type)
+    if (newAssignmentTranscriptFormat) {
+      updatedDesc = ensureTranscriptFormatInDescription(updatedDesc, newAssignmentTranscriptFormat)
+    }
+    if (assignmentEditorRef) {
+      assignmentEditorRef.innerHTML = updatedDesc
+    }
+    setNewAssignmentDescription(updatedDesc)
+  }
+
+  const handleAssignmentTranscriptFormatChange = (format: TranscriptFormatType | '') => {
+    setNewAssignmentTranscriptFormat(format)
+    const currentDesc = assignmentEditorRef?.innerHTML || newAssignmentDescription || ''
+    const updatedDesc = ensureTranscriptFormatInDescription(currentDesc, format)
     if (assignmentEditorRef) {
       assignmentEditorRef.innerHTML = updatedDesc
     }
@@ -3713,19 +3728,26 @@ export default function DashboardPage() {
 
     const parsed = parseAndFormatAssignment(rawText, { defaultAssignmentType: detectedType })
     if (parsed.isAssignment) {
+      const effectiveTranscriptFormat = parsed.transcriptFormat || newAssignmentTranscriptFormat
+      if (parsed.transcriptFormat) {
+        setNewAssignmentTranscriptFormat(parsed.transcriptFormat)
+      }
+      const htmlWithFormat = effectiveTranscriptFormat
+        ? ensureTranscriptFormatInDescription(parsed.formattedHtml, effectiveTranscriptFormat)
+        : parsed.formattedHtml
       if (parsed.code && (!newAssignmentFilename.trim() || !editAssignmentId)) {
         setNewAssignmentFilename(parsed.code)
         checkDuplicateFilename(parsed.code, editAssignmentId)
       }
       if (assignmentEditorRef) {
-        assignmentEditorRef.innerHTML = parsed.formattedHtml
+        assignmentEditorRef.innerHTML = htmlWithFormat
       }
-      setNewAssignmentDescription(parsed.formattedHtml)
+      setNewAssignmentDescription(htmlWithFormat)
       setToastMessage('✨ Formatted assignment with bold labels!')
       setShowToast(true)
       setTimeout(() => { setShowToast(false); setToastMessage(null) }, 2500)
     }
-  }, [newAssignmentFilename, editAssignmentId, assignmentEditorRef, checkDuplicateFilename, newAssignmentType])
+  }, [newAssignmentFilename, editAssignmentId, assignmentEditorRef, checkDuplicateFilename, newAssignmentType, newAssignmentTranscriptFormat])
 
   const handleAutoFormatClipboard = async () => {
     try {
@@ -3781,6 +3803,10 @@ export default function DashboardPage() {
 
     // Ensure description contains the selected Assignment Type
     descriptionContent = ensureAssignmentTypeInDescription(descriptionContent, newAssignmentType)
+    // Ensure description contains the selected Transcript Type if chosen
+    if (newAssignmentTranscriptFormat) {
+      descriptionContent = ensureTranscriptFormatInDescription(descriptionContent, newAssignmentTranscriptFormat)
+    }
 
     setIsAddingAssignment(true)
     try {
@@ -3812,6 +3838,7 @@ export default function DashboardPage() {
           attachmentUrl,
           isPriority: isPriorityAssignment,
           assignmentType: newAssignmentType,
+          transcriptFormat: newAssignmentTranscriptFormat || undefined,
         }),
       })
       let data: any = null
@@ -3825,6 +3852,7 @@ export default function DashboardPage() {
       setNewAssignmentFilename("")
       setNewAssignmentDescription("")
       setNewAssignmentType("Sameday Assignment")
+      setNewAssignmentTranscriptFormat("")
       setNewAssignmentAttachment(null)
       setIsPriorityAssignment(false)
       if (assignmentEditorRef) assignmentEditorRef.innerHTML = ''
@@ -3873,6 +3901,7 @@ export default function DashboardPage() {
             description: descriptionContent || null,
             isPriority: isPriorityAssignment,
             assignmentType: newAssignmentType,
+            transcriptFormat: newAssignmentTranscriptFormat,
           }),
         })
         const data = await res.json()
@@ -3890,6 +3919,7 @@ export default function DashboardPage() {
         setNewAssignmentFilename('')
         setNewAssignmentDescription('')
         setNewAssignmentType('Sameday Assignment')
+        setNewAssignmentTranscriptFormat('')
         if (assignmentEditorRef) assignmentEditorRef.innerHTML = ''
       } catch (err: any) {
         console.error('Update assignment error:', err)
@@ -5521,7 +5551,7 @@ export default function DashboardPage() {
             {isAddAssignmentModalOpen && activeWorker && (
               <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
                 <div className="bg-white rounded-xl shadow-2xl w-full max-w-2xl p-6 relative max-h-[90vh] overflow-y-auto">
-                  <button onClick={() => { setIsAddAssignmentModalOpen(false); setNewAssignmentFilename(""); setNewAssignmentDescription(""); setNewAssignmentType("Sameday Assignment"); setNewAssignmentAttachment(null); setDuplicateFilenameWarning(null); setIsCheckingDuplicate(false); if (assignmentEditorRef) assignmentEditorRef.innerHTML = '' }} className="absolute right-4 top-4 text-zinc-400 hover:text-zinc-900"><X className="h-5 w-5" /></button>
+                  <button onClick={() => { setIsAddAssignmentModalOpen(false); setNewAssignmentFilename(""); setNewAssignmentDescription(""); setNewAssignmentType("Sameday Assignment"); setNewAssignmentTranscriptFormat(""); setNewAssignmentAttachment(null); setDuplicateFilenameWarning(null); setIsCheckingDuplicate(false); if (assignmentEditorRef) assignmentEditorRef.innerHTML = '' }} className="absolute right-4 top-4 text-zinc-400 hover:text-zinc-900"><X className="h-5 w-5" /></button>
                   <h3 className="text-lg font-semibold text-zinc-900 mb-4">{editAssignmentId ? 'Edit Assignment' : 'Add New Assignment'}</h3>
                   <form onSubmit={(e) => { e.preventDefault(); saveAssignment(activeWorker.id) }} className="space-y-4">
                     {/* Auto-format client assignment banner */}
@@ -5651,6 +5681,29 @@ export default function DashboardPage() {
                           <span>Overnight Assignment</span>
                         </button>
                       </div>
+                    </div>
+
+                    {/* Transcript Format / Department Dropdown (used by Transcript Editor validation) */}
+                    <div>
+                      <label htmlFor="assignment-transcript-format" className="block text-sm font-medium text-zinc-700 mb-1">
+                        Transcript Type <span className="text-xs font-normal text-zinc-400">(for auto-validation in Transcript Editor)</span>
+                      </label>
+                      <select
+                        id="assignment-transcript-format"
+                        value={newAssignmentTranscriptFormat}
+                        onChange={(e) => handleAssignmentTranscriptFormatChange(e.target.value as TranscriptFormatType | '')}
+                        className="w-full rounded-xl border border-zinc-300 bg-white px-3 py-2.5 text-sm font-medium text-zinc-800 outline-none focus:border-purple-500 focus:ring-2 focus:ring-purple-500/20 transition-all cursor-pointer"
+                      >
+                        <option value="">Auto-detect from transcript (Optional)</option>
+                        {TRANSCRIPT_FORMAT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-zinc-500 mt-1">
+                        The Transcript Editor will automatically apply this department&apos;s formatting and style rules when the worker checks their transcript.
+                      </p>
                     </div>
 
                     <div>
@@ -5799,7 +5852,7 @@ export default function DashboardPage() {
                     </div>
 
                     <div className="flex gap-3">
-                      <button type="button" onClick={() => { setIsAddAssignmentModalOpen(false); setNewAssignmentFilename(""); setNewAssignmentDescription(""); setNewAssignmentType("Sameday Assignment"); setNewAssignmentAttachment(null); setDuplicateFilenameWarning(null); setIsCheckingDuplicate(false); if (assignmentEditorRef) assignmentEditorRef.innerHTML = '' }} className="flex-1 rounded-md border border-zinc-300 bg-white px-5 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-100 transition">Cancel</button>
+                      <button type="button" onClick={() => { setIsAddAssignmentModalOpen(false); setNewAssignmentFilename(""); setNewAssignmentDescription(""); setNewAssignmentType("Sameday Assignment"); setNewAssignmentTranscriptFormat(""); setNewAssignmentAttachment(null); setDuplicateFilenameWarning(null); setIsCheckingDuplicate(false); if (assignmentEditorRef) assignmentEditorRef.innerHTML = '' }} className="flex-1 rounded-md border border-zinc-300 bg-white px-5 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-100 transition">Cancel</button>
                       <button type="submit" disabled={isAddingAssignment || isUploadingAttachment} className="flex-1 inline-flex items-center justify-center gap-2 rounded-md bg-gradient-to-r from-cyan-600 to-sky-600 px-5 py-2 text-sm font-semibold text-white shadow-lg shadow-cyan-600/20 hover:from-cyan-700 hover:to-sky-700 disabled:opacity-50">
                         {isUploadingAttachment ? 'Uploading...' : isAddingAssignment ? (editAssignmentId ? 'Updating...' : 'Adding...') : (editAssignmentId ? 'Update Assignment' : 'Add Assignment')}
                       </button>
@@ -7951,7 +8004,7 @@ export default function DashboardPage() {
                   </div>
                 )}
                 {isAdmin && (
-                  <button onClick={() => { setIsCurrentAssignmentsModalOpen(false); setEditAssignmentId(null); setNewAssignmentFilename(''); setNewAssignmentDescription(''); setNewAssignmentType('Sameday Assignment'); setIsAddAssignmentModalOpen(true) }} className="inline-flex items-center gap-1 rounded-lg border border-cyan-300 bg-white px-2 py-1 text-[10px] font-semibold text-cyan-800 hover:bg-cyan-100 hover:border-cyan-400 transition-all shadow-sm hover:shadow-md">
+                  <button onClick={() => { setIsCurrentAssignmentsModalOpen(false); setEditAssignmentId(null); setNewAssignmentFilename(''); setNewAssignmentDescription(''); setNewAssignmentType('Sameday Assignment'); setNewAssignmentTranscriptFormat(''); setIsAddAssignmentModalOpen(true) }} className="inline-flex items-center gap-1 rounded-lg border border-cyan-300 bg-white px-2 py-1 text-[10px] font-semibold text-cyan-800 hover:bg-cyan-100 hover:border-cyan-400 transition-all shadow-sm hover:shadow-md">
                     <span>+</span> Add Assignment
                   </button>
                 )}
@@ -8032,7 +8085,7 @@ export default function DashboardPage() {
                                       </button>
                                     )}
                                     <button
-                                      onClick={() => { setEditAssignmentId(a.id); setNewAssignmentFilename(a.filename); setNewAssignmentDescription(a.description || ''); setNewAssignmentType(a.description && /overnight\s*assignment/i.test(a.description) ? 'Overnight Assignment' : 'Sameday Assignment'); setIsCurrentAssignmentsModalOpen(false); setIsAddAssignmentModalOpen(true); setAssignmentActionDropdown(null) }}
+                                      onClick={() => { setEditAssignmentId(a.id); setNewAssignmentFilename(a.filename); setNewAssignmentDescription(a.description || ''); setNewAssignmentType(a.description && /overnight\s*assignment/i.test(a.description) ? 'Overnight Assignment' : 'Sameday Assignment'); setNewAssignmentTranscriptFormat(extractTranscriptFormatFromDescription(a.description) || ''); setIsCurrentAssignmentsModalOpen(false); setIsAddAssignmentModalOpen(true); setAssignmentActionDropdown(null) }}
                                       className="w-full px-3 py-1.5 text-left text-[10px] font-semibold text-cyan-700 hover:bg-cyan-50 transition-colors flex items-center gap-1.5"
                                     >
                                       <FileEdit className="h-3 w-3" /> Edit
@@ -8212,7 +8265,7 @@ export default function DashboardPage() {
                                     </button>
                                   )}
                                   <button
-                                    onClick={() => { setEditAssignmentId(a.id); setNewAssignmentFilename(a.filename); setNewAssignmentDescription(a.description || ''); setNewAssignmentType(a.description && /overnight\s*assignment/i.test(a.description) ? 'Overnight Assignment' : 'Sameday Assignment'); setIsCurrentAssignmentsModalOpen(false); setIsAddAssignmentModalOpen(true); setAssignmentActionDropdown(null) }}
+                                    onClick={() => { setEditAssignmentId(a.id); setNewAssignmentFilename(a.filename); setNewAssignmentDescription(a.description || ''); setNewAssignmentType(a.description && /overnight\s*assignment/i.test(a.description) ? 'Overnight Assignment' : 'Sameday Assignment'); setNewAssignmentTranscriptFormat(extractTranscriptFormatFromDescription(a.description) || ''); setIsCurrentAssignmentsModalOpen(false); setIsAddAssignmentModalOpen(true); setAssignmentActionDropdown(null) }}
                                     className="w-full px-3 py-1.5 text-left text-[10px] font-semibold text-cyan-700 hover:bg-cyan-50 transition-colors flex items-center gap-1.5"
                                   >
                                     <FileEdit className="h-3 w-3" /> Edit
