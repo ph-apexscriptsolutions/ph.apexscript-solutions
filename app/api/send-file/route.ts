@@ -47,16 +47,37 @@ export async function POST(request: Request) {
     // Helper to extract alternative filenames from assignment description (e.g. "Filename: 0924.2012-2028.8494.")
     const extractAlternativeNames = (description?: string | null): string[] => {
       if (!description) return []
+      // Strip HTML tags so formats like <b>Filename:</b> 0924.2012-2028.8494 match cleanly
+      const plain = description.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
       const names: string[] = []
-      const fnMatch = description.match(/(?:Filename|File\s*Name)\s*:\s*([^\s<]+)/i)
+      const fnMatch = plain.match(/(?:^|\s)(?:Filename|File\s*Name)\s*:\s*([^\s,;|]+)/i)
       if (fnMatch && fnMatch[1]) {
         names.push(cleanFileBase(fnMatch[1]))
       }
-      const codeMatch = description.match(/Code\s*:\s*([^\s<]+)/i)
+      const codeMatch = plain.match(/(?:^|\s)Code\s*:\s*([^\s,;|]+)/i)
       if (codeMatch && codeMatch[1]) {
         names.push(cleanFileBase(codeMatch[1]))
       }
       return names
+    }
+
+    // Helper to check if a given fileName actually belongs to an assignment
+    const doesFileNameMatchAssignment = (assignment: any, rawName: string): boolean => {
+      if (!assignment || !rawName) return false
+      const nameWithoutExt = rawName.replace(/\.[^/.]+$/, '')
+      const normalized = cleanFileBase(rawName)
+      if (assignment.filename === nameWithoutExt || assignment.filename === rawName) {
+        return true
+      }
+      const assignedBase = cleanFileBase(assignment.filename || '')
+      if (assignedBase && assignedBase === normalized) {
+        return true
+      }
+      const altNames = extractAlternativeNames(assignment.description)
+      if (altNames.some((alt) => alt === normalized)) {
+        return true
+      }
+      return false
     }
 
     // Check if the caller is an admin (can bypass worker assignment restriction)
@@ -96,27 +117,20 @@ export async function POST(request: Request) {
     let matchedAssignment: any = null
 
     if (assignmentId) {
-      matchedAssignment = assignments?.find((a: any) => String(a.id) === String(assignmentId))
+      const candidate = assignments?.find((a: any) => String(a.id) === String(assignmentId))
+      if (candidate) {
+        if (doesFileNameMatchAssignment(candidate, fileName) || isCallerAdmin) {
+          matchedAssignment = candidate
+        } else {
+          return NextResponse.json({
+            error: `Filename "${fileName}" does not match the selected assignment ("${candidate.filename}"). Please verify you selected the right task and filename before submitting.`,
+          }, { status: 400 })
+        }
+      }
     }
 
     if (!matchedAssignment && assignments && assignments.length > 0) {
-      matchedAssignment = assignments.find((assignment: any) => {
-        // Direct exact match
-        if (assignment.filename === uploadedFileNameWithoutExt || assignment.filename === fileName) {
-          return true
-        }
-        // Normalized base comparison
-        const assignedBase = cleanFileBase(assignment.filename || '')
-        if (assignedBase && assignedBase === normalizedUploadedBase) {
-          return true
-        }
-        // Check alternative filenames from description
-        const altNames = extractAlternativeNames(assignment.description)
-        if (altNames.some((alt) => alt === normalizedUploadedBase || alt === cleanFileBase(fileName))) {
-          return true
-        }
-        return false
-      })
+      matchedAssignment = assignments.find((assignment: any) => doesFileNameMatchAssignment(assignment, fileName))
     }
 
     const isAssigned = !!matchedAssignment || isCallerAdmin

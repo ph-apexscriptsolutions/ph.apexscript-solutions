@@ -325,6 +325,8 @@ export default function TranscriptEditor({
   const [workerAssignments, setWorkerAssignments] = useState<any[]>([])
   const [loadingAssignments, setLoadingAssignments] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [submitAutoSelectReason, setSubmitAutoSelectReason] = useState<'none' | 'single' | 'audio' | 'manual'>('none')
+  const [clearAfterSubmit, setClearAfterSubmit] = useState(false)
 
   // ── ADMIN LIVE CURSOR / WORD TRACKING STATE ──
   // Workers broadcast their caret position; admins subscribe to see it live (100% silent to workers)
@@ -588,6 +590,44 @@ export default function TranscriptEditor({
       .catch(() => {})
   }, [effectiveUserId, userId, allWorkers])
 
+  // Helpers for parsing and matching assignment filenames reliably (even with HTML formatting)
+  const extractFilenameFromDescription = (description?: string | null): string => {
+    if (!description) return ''
+    const plain = description.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
+    const fnMatch = plain.match(/(?:^|\s)(?:Filename|File\s*Name)\s*:\s*([^\s,;|]+)/i)
+    return fnMatch && fnMatch[1] ? fnMatch[1].replace(/[.,;:!]+$/, '').trim() : ''
+  }
+
+  const extractCodeFromDescription = (description?: string | null): string => {
+    if (!description) return ''
+    const plain = description.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
+    const codeMatch = plain.match(/(?:^|\s)Code\s*:\s*([^\s,;|]+)/i)
+    return codeMatch && codeMatch[1] ? codeMatch[1].replace(/[.,;:!]+$/, '').trim() : ''
+  }
+
+  const normalizeAssignmentName = (name?: string | null): string => {
+    if (!name) return ''
+    return name
+      .trim()
+      .replace(/\.(txt|docx?|pdf|mp3|wav|m4a|aac|flac|ogg|wma)$/i, '')
+      .replace(/[.,;:!]+$/, '')
+      .trim()
+      .toLowerCase()
+  }
+
+  const assignmentMatchesAudio = (assignment: any, loadedAudioName: string): boolean => {
+    const normalizedAudio = normalizeAssignmentName(loadedAudioName)
+    if (!normalizedAudio || !assignment) return false
+    const candidates = [
+      assignment.filename,
+      extractFilenameFromDescription(assignment.description),
+      extractCodeFromDescription(assignment.description),
+    ]
+      .map(normalizeAssignmentName)
+      .filter(Boolean)
+    return candidates.includes(normalizedAudio)
+  }
+
   // Fetch worker's active assignments for the submit modal dropdown
   const fetchWorkerAssignmentsForSubmit = async () => {
     const targetId = effectiveUserId || userId
@@ -602,13 +642,35 @@ export default function TranscriptEditor({
           (a: any) => a.status === 'pending' || a.status === 'needs_revision'
         )
         setWorkerAssignments(active)
-        if (active.length > 0) {
-          const first = active[0]
-          setSelectedAssignmentId(String(first.id))
-          // Check if description has "Filename: ..."
-          const fnMatch = first.description?.match(/(?:Filename|File\s*Name)\s*:\s*([^\s<]+)/i)
-          const extractedName = fnMatch && fnMatch[1] ? fnMatch[1].replace(/[.,;:!]+$/, '').trim() : ''
-          setSubmitFileName(extractedName || first.filename || '')
+
+        if (active.length === 1) {
+          // Only 1 active assignment — safe to pre-select
+          const only = active[0]
+          const extractedName = extractFilenameFromDescription(only.description)
+          setSelectedAssignmentId(String(only.id))
+          setSubmitFileName(extractedName || only.filename || '')
+          setSubmitAutoSelectReason('single')
+        } else if (active.length > 1) {
+          // Multiple active assignments: NEVER blindly pick active[0] (newest/priority).
+          // Only auto-select if the loaded audio file uniquely matches exactly one assignment.
+          const audioMatches = audioFileName
+            ? active.filter((a: any) => assignmentMatchesAudio(a, audioFileName))
+            : []
+          if (audioMatches.length === 1) {
+            const matched = audioMatches[0]
+            const extractedName = extractFilenameFromDescription(matched.description)
+            setSelectedAssignmentId(String(matched.id))
+            setSubmitFileName(extractedName || matched.filename || '')
+            setSubmitAutoSelectReason('audio')
+          } else {
+            setSelectedAssignmentId('')
+            setSubmitFileName('')
+            setSubmitAutoSelectReason('manual')
+          }
+        } else {
+          setSelectedAssignmentId('')
+          setSubmitFileName('')
+          setSubmitAutoSelectReason('none')
         }
       }
     } catch (e) {
@@ -2534,6 +2596,10 @@ export default function TranscriptEditor({
       setStatusMessage({ type: 'error', text: 'Transcript is empty. Nothing to submit.' })
       return
     }
+    if (role !== 'admin' && workerAssignments.length > 0 && !selectedAssignmentId) {
+      setStatusMessage({ type: 'error', text: 'Please select the assigned task that matches this transcript before submitting.' })
+      return
+    }
     if (!submitFileName.trim()) {
       setStatusMessage({ type: 'error', text: 'Please enter a file name before submitting.' })
       return
@@ -2572,14 +2638,58 @@ export default function TranscriptEditor({
       if (!res.ok || data.error) {
         setStatusMessage({ type: 'error', text: data.error || 'Failed to submit transcript.' })
       } else {
+        const shouldClear = clearAfterSubmit
         setShowSubmitModal(false)
         setSubmitFileName('')
         setSelectedAssignmentId('')
+        setSubmitAutoSelectReason('none')
+        setClearAfterSubmit(false)
+
+        if (shouldClear) {
+          if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current)
+          if (editorRef.current) {
+            editorRef.current.innerHTML = ''
+          }
+          setWordCount(0)
+          setCharCount(0)
+          setDoubleSpaceCount(0)
+          autoSaveStatusRef.current = 'idle'
+          setAutoSaveStatus('idle')
+          try {
+            localStorage.removeItem(`transcript_autosave_slot2_${effectiveRole}_${effectiveUserId}`)
+            localStorage.removeItem(`transcript_draft_current_${effectiveRole}_${effectiveUserId}`)
+            localStorage.removeItem(`transcript_autosave_time_slot2_${effectiveRole}_${effectiveUserId}`)
+            localStorage.removeItem(`transcript_draft_time_${effectiveRole}_${effectiveUserId}`)
+            localStorage.removeItem(`transcript_autosave_slot5_${effectiveRole}_${effectiveUserId}`)
+          } catch {}
+          // Clear active cloud slot (and mirrored auto-save slot 2 if currently on slot 1)
+          const slotsToClear = activeSlot === 1 ? [1, 2] : [activeSlot]
+          await Promise.allSettled(
+            slotsToClear.map((slotNum) =>
+              fetch('/api/transcripts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  role: effectiveRole,
+                  userId: effectiveUserId,
+                  content: '',
+                  slot: slotNum,
+                  clientType: getMyClientType(),
+                  actorRole: role,
+                  actorUserId: userId,
+                }),
+              })
+            )
+          )
+          fetchSlotsList(effectiveUserId, effectiveRole)
+        }
+
         const base = data.isRevisionResubmission
-          ? '✅ Revision resubmitted successfully!'
-          : '✅ Transcript submitted successfully!'
+          ? `✅ Revision resubmitted successfully as "${fileName}"!`
+          : `✅ Transcript submitted successfully as "${fileName}"!`
+        const clearedNote = shouldClear ? ' Editor cleared.' : ''
         const warning = data.emailWarning ? ` (Note: ${data.emailWarning})` : ''
-        setStatusMessage({ type: 'success', text: base + warning })
+        setStatusMessage({ type: 'success', text: base + clearedNote + warning })
       }
     } catch (err: any) {
       setStatusMessage({ type: 'error', text: `Unexpected error: ${err.message}` })
@@ -3602,6 +3712,8 @@ export default function TranscriptEditor({
                 onClick={() => {
                   setSubmitFileName('')
                   setSelectedAssignmentId('')
+                  setSubmitAutoSelectReason('none')
+                  setClearAfterSubmit(false)
                   setShowSubmitModal(true)
                   fetchWorkerAssignmentsForSubmit()
                 }}
@@ -4321,7 +4433,7 @@ export default function TranscriptEditor({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-semibold text-zinc-700">
-                  Select Assigned Task
+                  Select Assigned Task {role !== 'admin' && workerAssignments.length > 0 && <span className="text-rose-500">*</span>}
                 </label>
                 {loadingAssignments && (
                   <span className="text-[10px] text-zinc-400 flex items-center gap-1">
@@ -4330,36 +4442,65 @@ export default function TranscriptEditor({
                 )}
               </div>
               {workerAssignments.length > 0 ? (
-                <select
-                  value={selectedAssignmentId}
-                  onChange={(e) => {
-                    const id = e.target.value
-                    setSelectedAssignmentId(id)
-                    const found = workerAssignments.find((a) => String(a.id) === id)
-                    if (found) {
-                      const fnMatch = found.description?.match(/(?:Filename|File\s*Name)\s*:\s*([^\s<]+)/i)
-                      const extractedName = fnMatch && fnMatch[1] ? fnMatch[1].replace(/[.,;:!]+$/, '').trim() : ''
-                      setSubmitFileName(extractedName || found.filename || '')
-                    }
-                  }}
-                  className="w-full text-xs px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-zinc-900 outline-none focus:ring-2 focus:ring-emerald-400/40 focus:border-emerald-300 font-medium"
-                >
-                  <option value="">-- Choose from your active assignments --</option>
-                  {workerAssignments.map((a) => {
-                    const fnMatch = a.description?.match(/(?:Filename|File\s*Name)\s*:\s*([^\s<]+)/i)
-                    const altName = fnMatch && fnMatch[1] ? fnMatch[1].replace(/[.,;:!]+$/, '').trim() : ''
-                    const displayLabel = altName && altName !== a.filename
-                      ? `${a.filename} (Filename: ${altName})`
-                      : a.filename
-                    const dueLabel = a.due_time ? ` • Due: ${a.due_time}` : ''
-                    const statusLabel = a.status === 'needs_revision' ? ' [Revision]' : ''
-                    return (
-                      <option key={a.id} value={String(a.id)}>
-                        {displayLabel}{statusLabel}{dueLabel}
-                      </option>
-                    )
-                  })}
-                </select>
+                <>
+                  <select
+                    value={selectedAssignmentId}
+                    onChange={(e) => {
+                      const id = e.target.value
+                      setSelectedAssignmentId(id)
+                      setSubmitAutoSelectReason('manual')
+                      const found = workerAssignments.find((a) => String(a.id) === id)
+                      if (found) {
+                        const extractedName = extractFilenameFromDescription(found.description)
+                        setSubmitFileName(extractedName || found.filename || '')
+                      } else {
+                        setSubmitFileName('')
+                      }
+                    }}
+                    className={`w-full text-xs px-3 py-2 rounded-xl border bg-slate-50 text-zinc-900 outline-none focus:ring-2 font-medium ${
+                      role !== 'admin' && !selectedAssignmentId
+                        ? 'border-amber-300 focus:ring-amber-400/40 focus:border-amber-400'
+                        : 'border-slate-200 focus:ring-emerald-400/40 focus:border-emerald-300'
+                    }`}
+                  >
+                    <option value="">-- Choose the exact task for this transcript --</option>
+                    {workerAssignments.map((a) => {
+                      const altName = extractFilenameFromDescription(a.description)
+                      const displayLabel = altName && altName !== a.filename
+                        ? `${a.filename} (Filename: ${altName})`
+                        : a.filename
+                      const dueLabel = a.due_time ? ` • Due: ${a.due_time}` : ''
+                      const statusLabel = a.status === 'needs_revision' ? ' [Revision]' : ''
+                      return (
+                        <option key={a.id} value={String(a.id)}>
+                          {displayLabel}{statusLabel}{dueLabel}
+                        </option>
+                      )
+                    })}
+                  </select>
+
+                  {workerAssignments.length > 1 && !selectedAssignmentId && (
+                    <div className="text-[11px] px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                      <span>
+                        You have <strong>{workerAssignments.length} active assignments</strong>. Please manually select the exact task that matches the transcript in your editor.
+                      </span>
+                    </div>
+                  )}
+
+                  {submitAutoSelectReason === 'audio' && selectedAssignmentId && (
+                    <div className="text-[11px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                      <span>Matched automatically to your loaded audio file. Please double-check before submitting.</span>
+                    </div>
+                  )}
+
+                  {submitAutoSelectReason === 'single' && selectedAssignmentId && (
+                    <div className="text-[11px] px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-800">
+                      ℹ️ Pre-selected your only active assignment. Please verify it matches this transcript.
+                    </div>
+                  )}
+                </>
               ) : (
                 <div className="text-[11px] px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-800">
                   {role === 'admin'
@@ -4372,7 +4513,7 @@ export default function TranscriptEditor({
             {/* File name input */}
             <div className="space-y-1.5">
               <label className="text-xs font-semibold text-zinc-700">
-                File name <span className="text-zinc-400 font-normal">(auto-filled or type manually)</span>
+                File name <span className="text-zinc-400 font-normal">(verify this matches your transcript)</span>
               </label>
               <div className="flex items-center gap-2">
                 <input
@@ -4380,13 +4521,44 @@ export default function TranscriptEditor({
                   value={submitFileName}
                   onChange={(e) => setSubmitFileName(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && !submitting) handleSubmitTranscript() }}
-                  placeholder="e.g. client_interview_2024"
+                  placeholder="Select an assigned task above"
                   className="flex-1 text-xs px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-zinc-900 placeholder-zinc-400 outline-none focus:ring-2 focus:ring-emerald-400/40 focus:border-emerald-300"
                   autoFocus
                 />
                 <span className="text-xs text-zinc-400 font-medium shrink-0">.txt</span>
               </div>
+              {audioFileName && selectedAssignmentId && (() => {
+                const selectedTask = workerAssignments.find((a) => String(a.id) === selectedAssignmentId)
+                const audioMatchesSelected = selectedTask ? assignmentMatchesAudio(selectedTask, audioFileName) : false
+                if (!audioMatchesSelected) {
+                  return (
+                    <div className="text-[11px] px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                      <span>
+                        Loaded audio (<strong>{audioFileName}</strong>) does not match this task&apos;s filename. Double-check that you picked the right assignment.
+                      </span>
+                    </div>
+                  )
+                }
+                return null
+              })()}
             </div>
+
+            {/* Transcript Preview for Confirmation */}
+            {(() => {
+              const previewText = getCleanPlainText().slice(0, 180).trim()
+              if (!previewText) return null
+              return (
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1">
+                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block">
+                    Transcript Preview (Verify Content Matches File Name):
+                  </span>
+                  <p className="text-[11px] text-zinc-700 leading-relaxed line-clamp-3 break-words font-mono bg-white border border-slate-200/80 rounded-xl px-2.5 py-1.5">
+                    {previewText}{getCleanPlainText().length > 180 ? '…' : ''}
+                  </p>
+                </div>
+              )
+            })()}
 
             {/* Pre-flight Quality Checklist */}
             <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3 space-y-2 text-xs">
@@ -4424,19 +4596,34 @@ export default function TranscriptEditor({
 
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-600 flex items-center gap-1.5">
-                    {submitFileName.trim() ? (
+                    {submitFileName.trim() && (role === 'admin' || workerAssignments.length === 0 || !!selectedAssignmentId) ? (
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                     ) : (
                       <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
                     )}
-                    File Name Specified
+                    Task &amp; File Name
                   </span>
-                  <span className={`font-semibold ${submitFileName.trim() ? 'text-emerald-700' : 'text-rose-600'}`}>
-                    {submitFileName.trim() ? 'Ready' : 'Missing'}
+                  <span className={`font-semibold ${submitFileName.trim() && (role === 'admin' || workerAssignments.length === 0 || !!selectedAssignmentId) ? 'text-emerald-700' : 'text-rose-600'}`}>
+                    {role !== 'admin' && workerAssignments.length > 0 && !selectedAssignmentId
+                      ? 'Select task'
+                      : submitFileName.trim()
+                        ? 'Ready'
+                        : 'Missing'}
                   </span>
                 </div>
               </div>
             </div>
+
+            {/* Optional: Clear editor & draft after submit */}
+            <label className="flex items-center gap-2 text-[11px] text-zinc-600 cursor-pointer select-none px-1">
+              <input
+                type="checkbox"
+                checked={clearAfterSubmit}
+                onChange={(e) => setClearAfterSubmit(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-400"
+              />
+              <span>Clear editor &amp; saved draft after successful submission</span>
+            </label>
 
             {/* Actions */}
             <div className="flex gap-2 pt-1">
@@ -4451,7 +4638,11 @@ export default function TranscriptEditor({
               <button
                 type="button"
                 onClick={handleSubmitTranscript}
-                disabled={submitting || !submitFileName.trim()}
+                disabled={
+                  submitting ||
+                  !submitFileName.trim() ||
+                  (role !== 'admin' && workerAssignments.length > 0 && !selectedAssignmentId)
+                }
                 className="flex-1 h-9 text-xs font-bold rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white shadow-md shadow-emerald-500/20 disabled:opacity-50 transition-all cursor-pointer flex items-center justify-center gap-1.5"
               >
                 {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
