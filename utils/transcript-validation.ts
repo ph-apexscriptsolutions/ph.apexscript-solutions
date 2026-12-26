@@ -1180,7 +1180,7 @@ export function detectFillerWords(transcript: string, format: string = 'unknown'
         ruleName: 'Filler Check',
         severity: 'low',
         foundText: match[0],
-        suggestedCorrection: 'Filler Check',
+        suggestedCorrection: 'Remove',
         line: lineIndex + 1,
         column: match.index + 1,
         ignored: false
@@ -1206,7 +1206,7 @@ export function detectFillerWords(transcript: string, format: string = 'unknown'
           ruleName: 'Filler Check',
           severity: 'low',
           foundText: match[0],
-          suggestedCorrection: 'Filler Check',
+          suggestedCorrection: 'Remove',
           line: lineIndex + 1,
           column: match.index + 1,
           ignored: false
@@ -2274,6 +2274,36 @@ export async function validateTranscript(
   onProgress?.({ stage: 'complete', current: 100, total: 100, message: `Validation complete (${validationTime}ms)` })
   
   return allIssues
+}
+
+// Determine if a suggested correction is a filler-word instruction (e.g. "Filler Word - Remove", "Filler Check")
+const FILLER_INSTRUCTION_REGEX = /^\s*filler(?:\s*words?)?\s*(?:[-–—:]\s*remove|[-–—:]\s*check|\s+check)?\s*$/i
+const REMOVE_ONLY_INSTRUCTION_REGEX = /^\s*remove(?:\s+(?:it|this|word|filler(?:\s*words?)?|repeated\s+word))?\s*$/i
+
+export function isFillerValidationIssue(issue: ValidationIssue): boolean {
+  const suggested = (issue.suggestedCorrection || '').trim()
+  const ruleName = (issue.ruleName || '').trim()
+  return (
+    ruleName === 'Filler Check' ||
+    FILLER_INSTRUCTION_REGEX.test(suggested) ||
+    (/filler/i.test(ruleName) && (/remove/i.test(suggested) || /check/i.test(suggested) || /filler/i.test(suggested)))
+  )
+}
+
+export function getDisplaySuggestedCorrection(issue: ValidationIssue): string {
+  if (isFillerValidationIssue(issue)) {
+    return 'Remove'
+  }
+  return issue.suggestedCorrection
+}
+
+export function canAutoReplaceValidationIssue(issue: ValidationIssue): boolean {
+  if (issue.id === 'format-mismatch-warning') return false
+  if (issue.ruleName === 'Repeated Words') return false
+  if (isFillerValidationIssue(issue)) return false
+  const suggested = (issue.suggestedCorrection || '').trim()
+  if (REMOVE_ONLY_INSTRUCTION_REGEX.test(suggested)) return false
+  return true
 }
 
 // Replace text in transcript

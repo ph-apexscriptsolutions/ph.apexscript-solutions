@@ -65,6 +65,8 @@ import {
   validateTranscript,
   detectFillerWords,
   detectTranscriptFormat,
+  canAutoReplaceValidationIssue,
+  getDisplaySuggestedCorrection,
   type ValidationIssue,
   type ValidationRule,
 } from '@/utils/transcript-validation'
@@ -1276,6 +1278,7 @@ export default function TranscriptEditor({
 
   const handleReplaceValidationIssue = useCallback(
     (issue: ValidationIssue) => {
+      if (!canAutoReplaceValidationIssue(issue)) return
       const range = locateIssueRange(issue)
       const editor = editorRef.current
       if (!range || !editor) {
@@ -5209,10 +5212,8 @@ export default function TranscriptEditor({
                     : issue.category === 'spelling'
                     ? 'bg-blue-100 text-blue-700 border-blue-200'
                     : 'bg-yellow-100 text-yellow-800 border-yellow-200'
-                const canAutoReplace =
-                  issue.ruleName !== 'Repeated Words' &&
-                  issue.ruleName !== 'Filler Check' &&
-                  issue.id !== 'format-mismatch-warning'
+                const canAutoReplace = canAutoReplaceValidationIssue(issue)
+                const displayedSuggestion = getDisplaySuggestedCorrection(issue)
 
                 return (
                   <div
@@ -5242,7 +5243,7 @@ export default function TranscriptEditor({
                       <div className="flex flex-wrap items-center gap-1">
                         <span className="text-zinc-500 font-medium">Suggested:</span>
                         <span className="font-mono text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 rounded px-1.5 py-0.5 break-all">
-                          {issue.suggestedCorrection}
+                          {displayedSuggestion}
                         </span>
                       </div>
                     </div>

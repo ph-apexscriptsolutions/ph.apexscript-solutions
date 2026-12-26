@@ -6,7 +6,7 @@ import { supabase } from "@/utils/supabase/client"
 import { FileText, HardDrive, LogOut, Calendar, X, Pencil, Save, User, ArrowLeft, Upload, UserPlus, CreditCard, Trash2, Check, Bell, AlertCircle, Tv, Mic, Headphones, FileEdit, Newspaper, Radio, Video, BookOpen, Gavel, TrendingUp, Activity, Search, Loader2, Copy, ChevronDown, ChevronUp, ChevronRight, Building2, Eye, MessageSquare, Zap, MoreVertical, Maximize2, Minimize2, ExternalLink, Laptop, Monitor, Clock, Sparkles, ClipboardPaste, Lock, Unlock } from "lucide-react"
 import { FlagIcon } from "@/components/flag-icon"
 import TranscriptCleanup from '@/components/TranscriptCleanup'
-import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat } from '@/utils/transcript-validation'
+import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat, canAutoReplaceValidationIssue, getDisplaySuggestedCorrection } from '@/utils/transcript-validation'
 import PriorityBroadcastModal from '@/components/priority-broadcast-modal'
 import AdminPriorityAnnouncementModal from '@/components/admin-priority-announcement-modal'
 import RevisionRequestModal from '@/components/revision-request-modal'
@@ -6857,11 +6857,11 @@ export default function DashboardPage() {
                                   <span className="font-semibold text-zinc-700">Found:</span> <span className="font-mono bg-red-50 text-red-700 px-1.5 py-0.5 rounded-md border border-red-200">{issue.foundText}</span>
                                 </div>
                                 <div className="text-[10px] text-zinc-600">
-                                  <span className="font-medium text-zinc-700">Suggested:</span> <span className="font-mono bg-green-50 text-green-700 px-2 py-0.5 rounded-md border border-green-200">{issue.suggestedCorrection}</span>
+                                  <span className="font-medium text-zinc-700">Suggested:</span> <span className="font-mono bg-green-50 text-green-700 px-2 py-0.5 rounded-md border border-green-200">{getDisplaySuggestedCorrection(issue)}</span>
                                 </div>
                               </div>
                               <div className="flex gap-1.5 flex-shrink-0">
-                                {issue.ruleName !== 'Repeated Words' && issue.ruleName !== 'Filler Check' && (
+                                {canAutoReplaceValidationIssue(issue) && (
                                   <button
                                     onClick={(e) => { e.stopPropagation(); handleReplaceIssue(issue) }}
                                     className="px-2 py-1 text-[10px] font-semibold bg-gradient-to-r from-green-500 to-emerald-600 text-white rounded-md hover:from-green-600 hover:to-emerald-700 transition-all shadow-sm"
