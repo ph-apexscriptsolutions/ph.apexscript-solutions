@@ -933,6 +933,28 @@ export async function validateSpelling(
   
   // Cache for spell check results - avoid checking same word multiple times
   const spellCheckCache = new Map<string, boolean>()
+
+  const isKnownEnglishWord = (candidate: string): boolean => {
+    const lower = candidate.toLowerCase()
+    const normalized = normalizeWordForMatching(candidate)
+    if (
+      commonEnglishWords.has(lower) ||
+      commonEnglishWords.has(normalized) ||
+      englishDictionary.has(lower) ||
+      englishDictionary.has(normalized)
+    ) {
+      return true
+    }
+    if (spellCheckCache.has(candidate)) {
+      return spellCheckCache.get(candidate)!
+    }
+    if (spell) {
+      const valid = spell.check(candidate) || (candidate !== lower && spell.check(lower))
+      spellCheckCache.set(candidate, valid)
+      return valid
+    }
+    return false
+  }
   
   // Track processed words to avoid duplicates
   const processedWords = new Set<string>()
@@ -966,49 +988,42 @@ export async function validateSpelling(
         console.log(`[DEBUG] Checking word: "${cleanWord}" (normalized: "${normalizedWord}")`)
       }
       
+      // 1. Exact case-insensitive match with custom dictionary (e.g. "opex" -> "OpEx", "ebitda" -> "EBITDA")
       for (const customTerm of customDictionary) {
-        const normalizedTerm = normalizeWordForMatching(customTerm)
-        
-        // DEBUG: Log when comparing specific terms
-        if ((cleanWord === 'ebtida' || cleanWord === 'canacord' || cleanWord === 'cannacord' || cleanWord === 'EBITDA' || cleanWord === 'Canaccord') && (customTerm === 'EBITDA' || customTerm === 'Canaccord')) {
-          console.log(`[DEBUG] Comparing: "${cleanWord}" -> "${customTerm}"`)
-          console.log(`[DEBUG] Normalized: "${normalizedWord}" -> "${normalizedTerm}"`)
-          console.log(`[DEBUG] Exact match: ${cleanWord === customTerm}`)
+        if (cleanWord !== customTerm && cleanWord.toLowerCase() === customTerm.toLowerCase()) {
+          const wordStart = line.indexOf(word)
+          const cleanWordStart = word.indexOf(cleanWord)
+          const column = wordStart + cleanWordStart + 1
+          console.log(`[validateSpelling] Found case mismatch: "${cleanWord}" -> "${customTerm}" at line ${lineIndex + 1}`)
+          issues.push({
+            id: `spelling-custom-${lineIndex}-${wordIndex}`,
+            category: 'spelling',
+            ruleName: 'Technical Dictionary',
+            severity: 'medium',
+            foundText: cleanWord,
+            suggestedCorrection: customTerm,
+            line: lineIndex + 1,
+            column: column,
+            ignored: false
+          })
+          return // Exit early after finding a match
         }
+      }
+
+      // Skip fuzzy matching if the word is already a valid English word (e.g. "open" vs "OpEx")
+      // or already an exact match in validUncommonWords
+      const skipFuzzyForEnglish = validUncommonWords.has(cleanWord) || isKnownEnglishWord(cleanWord)
+
+      for (const customTerm of customDictionary) {
+        if (skipFuzzyForEnglish) break
+        if (cleanWord.length < 3 || customTerm.length < 3) continue
+        const normalizedTerm = normalizeWordForMatching(customTerm)
         
         // Case-sensitive exact match check
         if (cleanWord !== customTerm) {
-          // Check if it's a case mismatch (same letters, different case)
-          // This should be flagged as an issue with 100% similarity
-          if (cleanWord.toLowerCase() === customTerm.toLowerCase()) {
-            // Calculate column: position of original word in line + position of cleanWord within original word
-            const wordStart = line.indexOf(word)
-            const cleanWordStart = word.indexOf(cleanWord)
-            const column = wordStart + cleanWordStart + 1
-            console.log(`[validateSpelling] Found case mismatch: "${cleanWord}" -> "${customTerm}" at line ${lineIndex + 1}`)
-            issues.push({
-              id: `spelling-custom-${lineIndex}-${wordIndex}`,
-              category: 'spelling',
-              ruleName: 'Technical Dictionary',
-              severity: 'medium',
-              foundText: cleanWord,
-              suggestedCorrection: customTerm,
-              line: lineIndex + 1,
-              column: column,
-              ignored: false
-            })
-            return // Exit early after finding a match
-          }
-          
           // Use strict fuzzy matching conditions for technical dictionary (case-sensitive)
           if (shouldFuzzyMatch(cleanWord, customTerm, normalizedWord, normalizedTerm)) {
             const similarity = calculateSimilarity(normalizedWord, normalizedTerm)
-            
-            // DEBUG: Log similarity for specific comparisons
-            if ((cleanWord === 'ebtida' || cleanWord === 'canacord' || cleanWord === 'cannacord') && (customTerm === 'EBITDA' || customTerm === 'Canaccord')) {
-              console.log(`[DEBUG] Similarity: ${similarity.toFixed(2)} (threshold: 0.65)`)
-              console.log(`[DEBUG] Passes threshold: ${similarity >= 0.65}`)
-            }
             
             // Use 65% threshold for Technical Dictionary (lower than 92% for names)
             // Technical terms are more distinctive and less prone to false positives
@@ -1031,14 +1046,6 @@ export async function validateSpelling(
                 ignored: false
               })
               return // Exit early after finding a match
-            }
-          } else {
-            // DEBUG: Log why fuzzy match failed
-            if ((cleanWord === 'ebtida' || cleanWord === 'canacord') && (customTerm === 'EBITDA' || customTerm === 'Canaccord')) {
-              console.log(`[DEBUG] shouldFuzzyMatch returned FALSE`)
-              console.log(`[DEBUG] First letter match: ${word[0].toLowerCase() === customTerm[0].toLowerCase()}`)
-              console.log(`[DEBUG] Length diff: ${Math.abs(word.length - customTerm.length)}`)
-              console.log(`[DEBUG] Is common English word: ${commonEnglishWords.has(normalizedTerm)}`)
             }
           }
         }
