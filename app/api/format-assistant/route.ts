@@ -4,6 +4,7 @@ import {
   getGuidelinesSupabaseClient,
   listAIStyleGuidelines,
 } from '@/lib/ai-style-guidelines-store'
+import { parseFormattingRuleMeta } from '@/utils/transcript-validation'
 
 const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash']
 
@@ -46,6 +47,8 @@ const STOP_WORDS = new Set([
 function buildKeywordFallbackReply(
   question: string,
   guidelines: AIStyleGuideline[],
+  formattingRules: any[],
+  dictionaryTerms: string[],
   department?: string
 ): string {
   const tokens = question
@@ -71,17 +74,48 @@ function buildKeywordFallbackReply(
           .slice(0, 2)
           .map((x) => x.item)
 
-  if (matchedGuidelines.length === 0) {
+  const matchedFormatting =
+    tokens.length === 0
+      ? []
+      : formattingRules
+          .map((r) => ({
+            item: r,
+            score: scoreText(`${r.name || ''} ${r.pattern || ''} ${r.replacement || ''} ${r.description || ''}`),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 3)
+          .map((x) => x.item)
+
+  const matchedTerms =
+    tokens.length === 0
+      ? []
+      : dictionaryTerms.filter((t) => tokens.some((tok) => t.toLowerCase().includes(tok))).slice(0, 5)
+
+  if (matchedGuidelines.length === 0 && matchedFormatting.length === 0 && matchedTerms.length === 0) {
     return `${NOT_IN_GUIDE_MESSAGE}${department && department !== 'all' ? ` (Department: ${department.toUpperCase()})` : ''}`
   }
 
-  const parts: string[] = ['Based on the Admin AI Style Rules:']
-  for (const g of matchedGuidelines) {
-    parts.push(
-      `• [${g.department.toUpperCase()} - ${g.category}] ${g.title}\n  ${g.rule_content}${
-        g.examples ? `\n  Examples:\n  ${g.examples.replace(/\n/g, '\n  ')}` : ''
-      }`
-    )
+  const parts: string[] = []
+  if (matchedGuidelines.length > 0) {
+    parts.push('Based on the Admin AI Style Rules:')
+    for (const g of matchedGuidelines) {
+      parts.push(
+        `• [${g.department.toUpperCase()} - ${g.category}] ${g.title}\n  ${g.rule_content}${
+          g.examples ? `\n  Examples:\n  ${g.examples.replace(/\n/g, '\n  ')}` : ''
+        }`
+      )
+    }
+  }
+  if (matchedFormatting.length > 0) {
+    parts.push('Based on saved Format Rules:')
+    for (const r of matchedFormatting) {
+      const actionLabel = r.actions?.includes('remove') && !r.replacement ? 'Remove' : `"${r.replacement || ''}"`
+      parts.push(`• ${r.name}: "${r.pattern}" → ${actionLabel}`)
+    }
+  }
+  if (matchedTerms.length > 0) {
+    parts.push(`Technical Dictionary capitalization/spelling:\n• ${matchedTerms.join(', ')}`)
   }
 
   return parts.join('\n\n')
@@ -97,18 +131,51 @@ export async function POST(request: Request) {
 
     const supabase = getGuidelinesSupabaseClient()
     let guidelines: AIStyleGuideline[] = []
+    let formattingRules: any[] = []
+    let dictionaryTerms: string[] = []
 
     if (supabase) {
-      try {
-        const res = await listAIStyleGuidelines(supabase, department)
-        guidelines = res.guidelines
-      } catch (dbErr) {
-        console.warn('Could not load ai_style_guidelines:', dbErr)
+      const [gRes, fRes, dRes] = await Promise.allSettled([
+        listAIStyleGuidelines(supabase, department),
+        (() => {
+          let q = supabase
+            .from('formatting_rules')
+            .select('name, description, pattern, replacement, department')
+            .limit(50)
+          if (department && department !== 'all') {
+            q = q.or(`department.eq.${department},department.eq.all`)
+          }
+          return q
+        })(),
+        (() => {
+          let q = supabase
+            .from('custom_dictionary')
+            .select('term')
+            .eq('enabled', true)
+            .limit(100)
+          if (department && department !== 'all') {
+            q = q.or(`department.eq.${department},department.eq.all`)
+          }
+          return q
+        })(),
+      ])
+
+      if (gRes.status === 'fulfilled') {
+        guidelines = gRes.value.guidelines
+      }
+      if (fRes.status === 'fulfilled' && fRes.value.data) {
+        formattingRules = fRes.value.data.map((r: any) => {
+          const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+          return { ...r, description: cleanDescription, actions }
+        })
+      }
+      if (dRes.status === 'fulfilled' && dRes.value.data) {
+        dictionaryTerms = dRes.value.data.map((d: any) => d.term).filter(Boolean)
       }
     }
 
-    // If no AI Style Rules exist for this department yet, immediately tell the worker to ask Senior Editor or PMHR
-    if (guidelines.length === 0) {
+    // If no Admin rules or terms exist for this department yet, tell the worker to ask Senior Editor or PMHR
+    if (guidelines.length === 0 && formattingRules.length === 0 && dictionaryTerms.length === 0) {
       return NextResponse.json({
         success: true,
         reply: NOT_IN_GUIDE_MESSAGE,
@@ -119,7 +186,7 @@ export async function POST(request: Request) {
     if (!apiKey) {
       return NextResponse.json({
         success: true,
-        reply: buildKeywordFallbackReply(message, guidelines, department),
+        reply: buildKeywordFallbackReply(message, guidelines, formattingRules, dictionaryTerms, department),
         fallback: true,
       })
     }
@@ -133,17 +200,30 @@ export async function POST(request: Request) {
       )
       .join('\n\n')
 
-    const systemPrompt = `You are the ApexScript AI Format Assistant.
-Your ONLY source of truth is the OFFICIAL ADMIN AI STYLE RULES listed below.
+    const formattingRulesText = formattingRules
+      .map((r: any) => {
+        const actionDesc =
+          r.actions?.includes('remove') && !r.replacement
+            ? 'Remove it'
+            : `Replace with "${r.replacement || ''}"`
+        return `- [${(r.department || 'all').toUpperCase()}] ${r.name}: "${r.pattern}" -> ${actionDesc}`
+      })
+      .join('\n')
 
-OFFICIAL ADMIN AI STYLE RULES:
-${customGuidelinesText}
+    const dictionaryText = dictionaryTerms.length > 0 ? dictionaryTerms.join(', ') : ''
+
+    const systemPrompt = `You are the ApexScript AI Format Assistant.
+Your ONLY source of truth is the OFFICIAL ADMIN RULES listed below (Admin AI Style Rules, Admin Format Rules, and Technical Dictionary terms).
+
+${customGuidelinesText ? `OFFICIAL ADMIN AI STYLE RULES:\n${customGuidelinesText}\n` : ''}
+${formattingRulesText ? `OFFICIAL ADMIN FORMAT RULES (including rules learned from edited transcripts):\n${formattingRulesText}\n` : ''}
+${dictionaryText ? `OFFICIAL TECHNICAL DICTIONARY TERMS (exact spelling/capitalization):\n${dictionaryText}\n` : ''}
 
 STRICT INSTRUCTIONS:
-1. Base your answer ONLY on the Official Admin AI Style Rules above. Do NOT use outside, general, or assumed transcription rules that are not written above.
+1. Base your answer ONLY on the Official Admin Rules above. Do NOT use outside, general, or assumed transcription rules that are not written above.
 2. Answer ONLY the specific question or topic the user asked about. Do NOT include, list, or append other unrelated rules from the list above (for example, if they ask about crosstalk, ONLY answer with the crosstalk rule — do NOT add speaker label rules or any other unrelated rules).
 3. Pay close attention to the requested department (${(department || 'all').toUpperCase()}). A rule marked for a specific department (e.g., SENATE) does NOT apply to a different department (e.g., CONFERENCE) unless it is marked ALL or matches the requested department.
-4. If the specific format, rule, or topic the user is asking about is NOT explicitly covered in the Official Admin AI Style Rules above, DO NOT guess, invent, or give generic formatting advice. Instead, reply clearly:
+4. If the specific format, rule, or topic the user is asking about is NOT explicitly covered in the Official Admin Rules above, DO NOT guess, invent, or give generic formatting advice. Instead, reply clearly:
    "This format is not yet in the AI Style Guide. It's better to ask the Senior Editor or PMHR for that format."
 5. When a matching rule IS present above, give a clean, concise answer with only that rule and its examples (do not dump raw "### [DEPARTMENT - Category]" headers).
 6. If the user pastes a transcript snippet, check it ONLY against the rules listed above.`
@@ -267,7 +347,7 @@ STRICT INSTRUCTIONS:
     ) {
       return NextResponse.json({
         success: true,
-        reply: buildKeywordFallbackReply(message, guidelines, department),
+        reply: buildKeywordFallbackReply(message, guidelines, formattingRules, dictionaryTerms, department),
         fallback: true,
       })
     }
