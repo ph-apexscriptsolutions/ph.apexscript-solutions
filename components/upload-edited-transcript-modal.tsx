@@ -7,17 +7,25 @@ interface UploadEditedTranscriptModalProps {
   isOpen: boolean
   onClose: () => void
   assignment: { id: number; filename: string } | null
+  assignments?: Array<{ id: number; filename: string; status?: string }>
+  workerId?: string
+  workerName?: string
   reviewedBy?: string
-  onSaved?: (assignmentId: number) => void
+  onSaved?: (savedInfo: { assignmentId?: number; reviewPath?: string }) => void
 }
 
 export default function UploadEditedTranscriptModal({
   isOpen,
   onClose,
   assignment,
+  assignments = [],
+  workerId,
+  workerName,
   reviewedBy,
   onSaved,
 }: UploadEditedTranscriptModalProps) {
+  const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>('custom')
+  const [customFilename, setCustomFilename] = useState('')
   const [hasSubmittedOnRecord, setHasSubmittedOnRecord] = useState(false)
   const [checkingExisting, setCheckingExisting] = useState(false)
   const [originalText, setOriginalText] = useState('')
@@ -27,12 +35,34 @@ export default function UploadEditedTranscriptModal({
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!isOpen || !assignment?.id) return
-    let cancelled = false
+    if (!isOpen) return
     setError(null)
+    if (assignment?.id) {
+      setSelectedAssignmentId(String(assignment.id))
+      setCustomFilename(assignment.filename || '')
+    } else if (assignments.length > 0) {
+      setSelectedAssignmentId(String(assignments[0].id))
+      setCustomFilename(assignments[0].filename || '')
+    } else {
+      setSelectedAssignmentId('custom')
+      setCustomFilename('')
+    }
+    setOriginalText('')
+    setEditedText('')
+    setReviewerNote('')
+    setHasSubmittedOnRecord(false)
+  }, [isOpen, assignment?.id, assignment?.filename, assignments])
+
+  useEffect(() => {
+    if (!isOpen) return
+    if (!selectedAssignmentId || selectedAssignmentId === 'custom') {
+      setHasSubmittedOnRecord(false)
+      return
+    }
+    let cancelled = false
     setCheckingExisting(true)
 
-    fetch(`/api/production-assignments/review-transcript?assignmentId=${assignment.id}`)
+    fetch(`/api/production-assignments/review-transcript?assignmentId=${selectedAssignmentId}`)
       .then((res) => res.json())
       .then((data) => {
         if (cancelled) return
@@ -54,37 +84,65 @@ export default function UploadEditedTranscriptModal({
     return () => {
       cancelled = true
     }
-  }, [isOpen, assignment?.id])
+  }, [isOpen, selectedAssignmentId])
 
-  if (!isOpen || !assignment) return null
+  if (!isOpen) return null
+
+  const activeAssignmentObj =
+    selectedAssignmentId !== 'custom'
+      ? assignments.find((a) => String(a.id) === selectedAssignmentId) || assignment
+      : null
+
+  const resolvedFilename =
+    selectedAssignmentId === 'custom'
+      ? customFilename.trim()
+      : activeAssignmentObj?.filename || customFilename.trim()
 
   const handleFileLoad = async (e: React.ChangeEvent<HTMLInputElement>, target: 'original' | 'edited') => {
     const file = e.target.files?.[0]
     if (!file) return
     const text = await file.text()
-    if (target === 'original') setOriginalText(text)
-    else setEditedText(text)
+    if (target === 'original') {
+      setOriginalText(text)
+      if (selectedAssignmentId === 'custom' && !customFilename.trim()) {
+        setCustomFilename(file.name)
+      }
+    } else {
+      setEditedText(text)
+      if (selectedAssignmentId === 'custom' && !customFilename.trim()) {
+        setCustomFilename(file.name)
+      }
+    }
     setError(null)
   }
 
   const handleSave = async () => {
+    if (selectedAssignmentId === 'custom' && !resolvedFilename) {
+      setError('Please enter a file name or select an assignment.')
+      return
+    }
     if (!editedText.trim()) {
       setError('Please upload or paste the edited transcript.')
       return
     }
     if (!hasSubmittedOnRecord && !originalText.trim()) {
-      setError('Worker’s original transcript was not saved on record. Please upload or paste the original transcript too.')
+      setError('Please upload or paste the worker’s original transcript so errors can be highlighted in red.')
       return
     }
 
     setIsSaving(true)
     setError(null)
     try {
+      const numericAssignmentId =
+        selectedAssignmentId !== 'custom' ? parseInt(selectedAssignmentId, 10) : undefined
+
       const res = await fetch('/api/production-assignments/review-transcript', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          assignmentId: assignment.id,
+          assignmentId: numericAssignmentId,
+          workerId,
+          filename: resolvedFilename || undefined,
           originalText: originalText.trim() || undefined,
           editedText,
           reviewerNote: reviewerNote.trim() || undefined,
@@ -94,7 +152,7 @@ export default function UploadEditedTranscriptModal({
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to save edited transcript')
 
-      onSaved?.(assignment.id)
+      onSaved?.({ assignmentId: numericAssignmentId, reviewPath: data.reviewPath })
       onClose()
     } catch (err: any) {
       setError(err.message || 'Failed to save edited transcript')
@@ -113,8 +171,10 @@ export default function UploadEditedTranscriptModal({
               <FileCheck2 className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-bold text-slate-900">Share Edited Transcript (Mistake Viewer)</h3>
-              <p className="text-[11px] text-slate-600 truncate">Assignment: {assignment.filename}</p>
+              <h3 className="text-sm font-bold text-slate-900">Upload Edited Transcript</h3>
+              <p className="text-[11px] text-slate-600 truncate">
+                {workerName ? `Worker: ${workerName}` : 'Share red/green mistake highlights with worker'}
+              </p>
             </div>
           </div>
           <button type="button" onClick={onClose} className="text-zinc-400 hover:text-zinc-700 p-1">
@@ -123,6 +183,39 @@ export default function UploadEditedTranscriptModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Assignment selector or Custom filename */}
+          {!assignment && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Select Assignment</label>
+                <select
+                  value={selectedAssignmentId}
+                  onChange={(e) => setSelectedAssignmentId(e.target.value)}
+                  className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  {assignments.map((a) => (
+                    <option key={a.id} value={String(a.id)}>
+                      {a.filename} ({a.status})
+                    </option>
+                  ))}
+                  <option value="custom">+ Custom / Standalone File</option>
+                </select>
+              </div>
+              {selectedAssignmentId === 'custom' && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Transcript File Name *</label>
+                  <input
+                    type="text"
+                    value={customFilename}
+                    onChange={(e) => setCustomFilename(e.target.value)}
+                    placeholder="e.g. 0924_conference_call.txt"
+                    className="w-full rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Status of worker's original transcript */}
           {checkingExisting ? (
             <div className="flex items-center gap-2 text-xs text-zinc-500">
@@ -145,7 +238,7 @@ export default function UploadEditedTranscriptModal({
                 </label>
               </div>
               <p className="text-[11px] text-amber-700">
-                Not found on record (submitted before auto-save was enabled). Upload or paste the worker’s version:
+                Upload or paste the worker’s original version so mistakes can be highlighted in red:
               </p>
               <textarea
                 value={originalText}

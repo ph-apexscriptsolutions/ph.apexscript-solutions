@@ -33,13 +33,96 @@ async function downloadTextIfExists(supabase: any, path: string): Promise<string
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url)
+    const action = searchParams.get('action')
     const assignmentId = searchParams.get('assignmentId')
     const assignmentIdsParam = searchParams.get('assignmentIds')
+    const workerId = searchParams.get('workerId')
+    const reviewPath = searchParams.get('reviewPath')
 
     const supabase = getSupabaseClient()
     await ensureBucket(supabase)
 
-    // Batch check which assignments have an edited transcript available
+    // List all edited transcripts for a worker (both assignment-linked and standalone)
+    if (action === 'worker-list' && workerId) {
+      const items: Array<{
+        reviewPath: string
+        assignmentId: number | null
+        filename: string
+        updatedAt: string | null
+        reviewerNote: string | null
+        reviewedBy: string | null
+      }> = []
+
+      // 1. Check assignment-linked reviews
+      const ids = (assignmentIdsParam || '')
+        .split(',')
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => !Number.isNaN(n) && n > 0)
+        .slice(0, 100)
+
+      await Promise.all(
+        ids.map(async (id) => {
+          const basePath = `reviews/assignment_${id}`
+          const { data: files, error } = await supabase.storage.from(BUCKET).list(basePath, { limit: 10 })
+          if (!error && files && files.some((f: any) => f.name === 'edited.txt')) {
+            const metaText = await downloadTextIfExists(supabase, `${basePath}/meta.json`)
+            let meta: any = null
+            if (metaText) {
+              try { meta = JSON.parse(metaText) } catch { meta = null }
+            }
+            items.push({
+              reviewPath: basePath,
+              assignmentId: id,
+              filename: meta?.filename || `Assignment #${id}`,
+              updatedAt: meta?.updatedAt || null,
+              reviewerNote: meta?.reviewerNote || null,
+              reviewedBy: meta?.reviewedBy || null,
+            })
+          }
+        })
+      )
+
+      // 2. Check standalone worker reviews under reviews/worker_{workerId}/
+      const workerFolder = `reviews/worker_${workerId}`
+      const { data: customFolders, error: customErr } = await supabase.storage
+        .from(BUCKET)
+        .list(workerFolder, { limit: 100 })
+
+      if (!customErr && customFolders && customFolders.length > 0) {
+        await Promise.all(
+          customFolders.map(async (folder: any) => {
+            if (!folder?.name) return
+            const basePath = `${workerFolder}/${folder.name}`
+            const { data: files, error } = await supabase.storage.from(BUCKET).list(basePath, { limit: 10 })
+            if (!error && files && files.some((f: any) => f.name === 'edited.txt')) {
+              const metaText = await downloadTextIfExists(supabase, `${basePath}/meta.json`)
+              let meta: any = null
+              if (metaText) {
+                try { meta = JSON.parse(metaText) } catch { meta = null }
+              }
+              items.push({
+                reviewPath: basePath,
+                assignmentId: null,
+                filename: meta?.filename || folder.name,
+                updatedAt: meta?.updatedAt || null,
+                reviewerNote: meta?.reviewerNote || null,
+                reviewedBy: meta?.reviewedBy || null,
+              })
+            }
+          })
+        )
+      }
+
+      items.sort((a, b) => {
+        const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : 0
+        const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : 0
+        return tb - ta
+      })
+
+      return NextResponse.json({ items })
+    }
+
+    // Batch check which assignment IDs have an edited transcript available
     if (assignmentIdsParam) {
       const ids = assignmentIdsParam
         .split(',')
@@ -70,11 +153,15 @@ export async function GET(request: Request) {
       return NextResponse.json({ reviewedIds, submittedIds })
     }
 
-    if (!assignmentId) {
-      return NextResponse.json({ error: 'Missing assignmentId parameter' }, { status: 400 })
+    if (!reviewPath && !assignmentId) {
+      return NextResponse.json({ error: 'Missing assignmentId or reviewPath parameter' }, { status: 400 })
     }
 
-    const basePath = `reviews/assignment_${assignmentId}`
+    // Sanitize reviewPath so it stays under reviews/
+    const basePath = reviewPath && reviewPath.startsWith('reviews/')
+      ? reviewPath.replace(/\.\./g, '')
+      : `reviews/assignment_${assignmentId}`
+
     const [originalText, submittedText, editedText, metaText] = await Promise.all([
       downloadTextIfExists(supabase, `${basePath}/original.txt`),
       downloadTextIfExists(supabase, `${basePath}/submitted.txt`),
@@ -111,10 +198,10 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     const body = await request.json()
-    const { assignmentId, originalText, editedText, reviewerNote, reviewedBy } = body
+    const { assignmentId, workerId, filename, originalText, editedText, reviewerNote, reviewedBy } = body
 
-    if (!assignmentId) {
-      return NextResponse.json({ error: 'Missing assignmentId' }, { status: 400 })
+    if (!assignmentId && !workerId) {
+      return NextResponse.json({ error: 'Missing assignmentId or workerId' }, { status: 400 })
     }
     if (typeof editedText !== 'string' || !editedText.trim()) {
       return NextResponse.json({ error: 'Edited transcript text is required.' }, { status: 400 })
@@ -123,14 +210,16 @@ export async function POST(request: Request) {
     const supabase = getSupabaseClient()
     await ensureBucket(supabase)
 
-    const basePath = `reviews/assignment_${assignmentId}`
+    const basePath = assignmentId
+      ? `reviews/assignment_${assignmentId}`
+      : `reviews/worker_${workerId}/custom_${Date.now()}`
 
     // Resolve original text: use provided text, or fall back to worker's auto-saved submission
     let resolvedOriginal = typeof originalText === 'string' && originalText.trim().length > 0
       ? originalText
       : null
 
-    if (!resolvedOriginal) {
+    if (!resolvedOriginal && assignmentId) {
       resolvedOriginal =
         (await downloadTextIfExists(supabase, `${basePath}/submitted.txt`)) ??
         (await downloadTextIfExists(supabase, `${basePath}/original.txt`))
@@ -138,7 +227,7 @@ export async function POST(request: Request) {
 
     if (!resolvedOriginal || !resolvedOriginal.trim()) {
       return NextResponse.json(
-        { error: 'Worker original transcript was not found on record. Please paste or upload the worker’s original transcript as well.' },
+        { error: 'Worker original transcript was not found on record. Please upload or paste the worker’s original transcript as well.' },
         { status: 400 }
       )
     }
@@ -163,7 +252,9 @@ export async function POST(request: Request) {
           new Blob(
             [
               JSON.stringify({
-                assignmentId,
+                assignmentId: assignmentId || null,
+                workerId: workerId || null,
+                filename: filename || (assignmentId ? `Assignment #${assignmentId}` : 'Edited Transcript'),
                 updatedAt: new Date().toISOString(),
                 reviewedBy: reviewedBy || 'Admin',
                 reviewerNote: reviewerNote || null,
@@ -185,7 +276,7 @@ export async function POST(request: Request) {
       }
     }
 
-    return NextResponse.json({ success: true })
+    return NextResponse.json({ success: true, reviewPath: basePath })
   } catch (err: any) {
     console.error('Review transcript POST error:', err)
     return NextResponse.json({ error: err.message || 'Failed to save review transcript' }, { status: 500 })

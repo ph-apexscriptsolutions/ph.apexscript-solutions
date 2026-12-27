@@ -7,7 +7,7 @@ import { computeWordDiffLines, type WordDiffSegment } from '@/utils/transcript-d
 interface TranscriptReviewModalProps {
   isOpen: boolean
   onClose: () => void
-  assignment: { id: number; filename: string; revision_note?: string | null } | null
+  assignment: { id?: number; reviewPath?: string; filename: string; revision_note?: string | null } | null
 }
 
 function renderSegments(segments: WordDiffSegment[]) {
@@ -52,14 +52,17 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
-    if (!isOpen || !assignment?.id) return
+    if (!isOpen || (!assignment?.id && !assignment?.reviewPath)) return
     let cancelled = false
 
     const loadReview = async () => {
       setLoading(true)
       setError(null)
       try {
-        const res = await fetch(`/api/production-assignments/review-transcript?assignmentId=${assignment.id}`)
+        const query = assignment.reviewPath
+          ? `reviewPath=${encodeURIComponent(assignment.reviewPath)}`
+          : `assignmentId=${assignment.id}`
+        const res = await fetch(`/api/production-assignments/review-transcript?${query}`)
         const data = await res.json()
         if (!res.ok) throw new Error(data.error || 'Failed to load edited transcript')
         if (cancelled) return
@@ -87,7 +90,7 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
     return () => {
       cancelled = true
     }
-  }, [isOpen, assignment?.id])
+  }, [isOpen, assignment?.id, assignment?.reviewPath])
 
   const diffResult = useMemo(() => {
     if (!originalText && !editedText) return null

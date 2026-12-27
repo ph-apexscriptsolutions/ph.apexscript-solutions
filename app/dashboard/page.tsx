@@ -13,6 +13,7 @@ import AdminPriorityAnnouncementModal from '@/components/admin-priority-announce
 import RevisionRequestModal from '@/components/revision-request-modal'
 import TranscriptReviewModal from '@/components/transcript-review-modal'
 import UploadEditedTranscriptModal from '@/components/upload-edited-transcript-modal'
+import WorkerEditedTranscriptsModal, { type WorkerEditedTranscriptItem } from '@/components/worker-edited-transcripts-modal'
 import { DashboardCardStyleModal } from '@/components/dashboard-card-style-modal'
 import FormatAssistantModal from '@/components/format-assistant-modal'
 import AIStyleGuidelinesAdminModal from '@/components/ai-style-guidelines-admin-modal'
@@ -837,6 +838,9 @@ export default function DashboardPage() {
   const [reviewTargetAssignment, setReviewTargetAssignment] = useState<any | null>(null)
   const [isUploadEditedModalOpen, setIsUploadEditedModalOpen] = useState(false)
   const [uploadEditedTargetAssignment, setUploadEditedTargetAssignment] = useState<any | null>(null)
+  const [workerEditedTranscripts, setWorkerEditedTranscripts] = useState<WorkerEditedTranscriptItem[]>([])
+  const [isLoadingEditedTranscripts, setIsLoadingEditedTranscripts] = useState(false)
+  const [isWorkerEditedListModalOpen, setIsWorkerEditedListModalOpen] = useState(false)
 
   // Issue History
   const [workerValidatorIssues, setWorkerValidatorIssues] = useState<any[]>([])
@@ -4065,7 +4069,42 @@ export default function DashboardPage() {
     }
   }
 
+  const fetchWorkerEditedTranscripts = useCallback(async (workerIdToLoad: string, currentAssignments: any[]) => {
+    if (!workerIdToLoad) return
+    setIsLoadingEditedTranscripts(true)
+    try {
+      const ids = (currentAssignments || []).map((a: any) => a.id).filter(Boolean).join(',')
+      const res = await fetch(
+        `/api/production-assignments/review-transcript?action=worker-list&workerId=${encodeURIComponent(workerIdToLoad)}&assignmentIds=${encodeURIComponent(ids)}`
+      )
+      const data = await res.json()
+      if (Array.isArray(data.items)) {
+        const assignmentNameMap = new Map<number, string>(
+          (currentAssignments || []).map((a: any) => [a.id, a.filename])
+        )
+        setWorkerEditedTranscripts(
+          data.items.map((item: WorkerEditedTranscriptItem) => ({
+            ...item,
+            filename:
+              item.assignmentId && assignmentNameMap.has(item.assignmentId)
+                ? assignmentNameMap.get(item.assignmentId)!
+                : item.filename,
+          }))
+        )
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsLoadingEditedTranscripts(false)
+    }
+  }, [])
+
   useEffect(() => {
+    if (activeWorker?.id) {
+      fetchWorkerEditedTranscripts(activeWorker.id, assignments)
+    } else {
+      setWorkerEditedTranscripts([])
+    }
     if (!assignments || assignments.length === 0) {
       setReviewedAssignmentIds(new Set())
       return
@@ -4084,7 +4123,7 @@ export default function DashboardPage() {
     return () => {
       cancelled = true
     }
-  }, [assignments])
+  }, [assignments, activeWorker?.id, fetchWorkerEditedTranscripts])
 
   if (loading && !user) return <div className="flex min-h-screen items-center justify-center bg-zinc-50"><p className="text-zinc-500">Loading...</p></div>
 
@@ -5263,12 +5302,37 @@ export default function DashboardPage() {
                     </table>
                   </div>
                 </div>
-                <div className="border-t border-black/10 dark:border-white/10 px-6 py-4 flex flex-col sm:flex-row items-center justify-center gap-2 bg-black/10 dark:bg-white/5">
+                <div className="border-t border-black/10 dark:border-white/10 px-6 py-4 flex flex-wrap items-center justify-center gap-2 bg-black/10 dark:bg-white/5">
                   {isAdmin && (
                     <button onClick={() => setIsManualAddModalOpen(true)} className="inline-flex items-center gap-2 rounded-xl border border-black/20 dark:border-white/20 bg-black/10 dark:bg-white/10 px-4 py-2.5 text-sm font-semibold text-current shadow-sm hover:bg-black/20 dark:hover:bg-white/20 transition-all">
                       <FileText className="h-4 w-4" /> Add File Manually
                     </button>
                   )}
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => { setUploadEditedTargetAssignment(null); setIsUploadEditedModalOpen(true) }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-2 text-xs font-semibold text-white shadow-md hover:from-emerald-700 hover:to-teal-700 transition-all"
+                    >
+                      <FileCheck2 className="h-3.5 w-3.5" /> Upload Edited Transcript
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeWorker?.id) fetchWorkerEditedTranscripts(activeWorker.id, assignments)
+                      setIsWorkerEditedListModalOpen(true)
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-md hover:opacity-95 transition-all"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>Edited Transcripts</span>
+                    {workerEditedTranscripts.length > 0 && (
+                      <span className="ml-0.5 rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-bold">
+                        {workerEditedTranscripts.length}
+                      </span>
+                    )}
+                  </button>
                   <button onClick={() => setIsUploadModalOpen(true)} className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-black to-zinc-900 px-4 py-2 text-xs font-semibold text-white shadow-[0_0_15px_rgba(0,0,0,0.5)] hover:shadow-[0_0_25px_rgba(0,0,0,0.7)] transition-all">
                     <Upload className="h-3.5 w-3.5" /> Upload File
                   </button>
@@ -5527,6 +5591,48 @@ export default function DashboardPage() {
                           <svg className="h-2.5 w-2.5 text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>
                         </div>
                       </button>
+
+                      {/* Edited Transcripts (Worker Mistake Viewer) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (activeWorker?.id) fetchWorkerEditedTranscripts(activeWorker.id, assignments)
+                          setIsWorkerEditedListModalOpen(true)
+                        }}
+                        className="group relative flex flex-col items-start gap-1 rounded-md border border-white/10 bg-white/5 p-2 text-left backdrop-blur-sm hover:bg-white/10 hover:border-emerald-400/40 transition-all duration-200 hover:shadow-xl hover:shadow-emerald-600/20"
+                      >
+                        <div className="flex items-center justify-between w-full">
+                          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-rose-500 to-emerald-600 shadow-lg shadow-emerald-500/30 group-hover:scale-110 transition-transform duration-200">
+                            <FileCheck2 className="h-3 w-3 text-white" />
+                          </div>
+                          {workerEditedTranscripts.length > 0 && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-500 text-white text-[9px] font-bold shadow-sm">
+                              {workerEditedTranscripts.length}
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[11px] font-semibold text-white">Edited Transcripts</p>
+                          <p className="mt-0.5 text-[8px] leading-relaxed text-zinc-400">Check errors &amp; corrections</p>
+                        </div>
+                      </button>
+
+                      {/* Admin Upload Edited Transcript */}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => { setUploadEditedTargetAssignment(null); setIsUploadEditedModalOpen(true) }}
+                          className="group relative flex flex-col items-start gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/10 p-2 text-left backdrop-blur-sm hover:bg-emerald-500/20 hover:border-emerald-400/60 transition-all duration-200 hover:shadow-xl hover:shadow-emerald-600/20"
+                        >
+                          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-emerald-500 to-teal-600 shadow-lg shadow-emerald-500/30 group-hover:scale-110 transition-transform duration-200">
+                            <Upload className="h-3 w-3 text-white" />
+                          </div>
+                          <div>
+                            <p className="text-[11px] font-semibold text-white">Upload Edited File</p>
+                            <p className="mt-0.5 text-[8px] leading-relaxed text-emerald-200/80">Share mistakes with worker</p>
+                          </div>
+                        </button>
+                      )}
 
                       {/* Transcript Cleanup */}
                       <button
@@ -10029,6 +10135,25 @@ export default function DashboardPage() {
         onSubmit={handleRequestRevision}
       />
 
+      {/* ── Worker Edited Transcripts List Modal ── */}
+      <WorkerEditedTranscriptsModal
+        isOpen={isWorkerEditedListModalOpen}
+        onClose={() => setIsWorkerEditedListModalOpen(false)}
+        items={workerEditedTranscripts}
+        loading={isLoadingEditedTranscripts}
+        workerName={activeWorker?.full_name}
+        onSelectReview={(item) => {
+          setIsWorkerEditedListModalOpen(false)
+          setReviewTargetAssignment({
+            id: item.assignmentId ?? undefined,
+            reviewPath: item.reviewPath,
+            filename: item.filename,
+            revision_note: item.reviewerNote,
+          })
+          setIsTranscriptReviewModalOpen(true)
+        }}
+      />
+
       {/* ── Worker Transcript Mistakes & Corrections Modal ── */}
       <TranscriptReviewModal
         isOpen={isTranscriptReviewModalOpen}
@@ -10041,9 +10166,17 @@ export default function DashboardPage() {
         isOpen={isUploadEditedModalOpen}
         onClose={() => { setIsUploadEditedModalOpen(false); setUploadEditedTargetAssignment(null) }}
         assignment={uploadEditedTargetAssignment}
+        assignments={assignments}
+        workerId={activeWorker?.id}
+        workerName={activeWorker?.full_name}
         reviewedBy={profile?.full_name || 'Admin'}
-        onSaved={(savedId) => {
-          setReviewedAssignmentIds((prev) => new Set(prev).add(savedId))
+        onSaved={(savedInfo) => {
+          if (savedInfo?.assignmentId) {
+            setReviewedAssignmentIds((prev) => new Set(prev).add(savedInfo.assignmentId!))
+          }
+          if (activeWorker?.id) {
+            fetchWorkerEditedTranscripts(activeWorker.id, assignments)
+          }
           setToastMessage('✅ Edited transcript saved — worker can now view their mistakes')
           setShowToast(true)
           setTimeout(() => { setShowToast(false); setToastMessage(null) }, 4000)
