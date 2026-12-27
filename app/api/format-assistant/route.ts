@@ -4,7 +4,6 @@ import {
   getGuidelinesSupabaseClient,
   listAIStyleGuidelines,
 } from '@/lib/ai-style-guidelines-store'
-import { parseFormattingRuleMeta } from '@/utils/transcript-validation'
 
 const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash']
 
@@ -35,11 +34,13 @@ async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> 
   }
 }
 
+const NOT_IN_GUIDE_MESSAGE =
+  'This format is not yet in the AI Style Guide. Please ask the Senior Editor or PMHR for the correct format.'
+
 function buildKeywordFallbackReply(
   question: string,
   guidelines: AIStyleGuideline[],
-  formattingRules: any[],
-  validationRules: any[]
+  department?: string
 ): string {
   const tokens = question
     .toLowerCase()
@@ -61,44 +62,18 @@ function buildKeywordFallbackReply(
     .slice(0, 4)
     .map((x) => x.item)
 
-  const matchedRules = [...formattingRules, ...validationRules]
-    .map((r) => ({
-      item: r,
-      score: scoreText(`${r.name || r.rule_name || ''} ${r.pattern || r.find || ''} ${r.replacement || r.replace || ''} ${r.description || ''}`),
-    }))
-    .filter((x) => x.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4)
-    .map((x) => x.item)
-
-  const parts: string[] = []
-  if (matchedGuidelines.length > 0) {
-    parts.push('Here are the matching Admin AI Style Guidelines:')
-    for (const g of matchedGuidelines) {
-      parts.push(
-        `• [${g.department.toUpperCase()} - ${g.category}] ${g.title}\n  ${g.rule_content}${
-          g.examples ? `\n  Examples:\n  ${g.examples.replace(/\n/g, '\n  ')}` : ''
-        }`
-      )
-    }
-  }
-  if (matchedRules.length > 0) {
-    parts.push('Matching Formatting / Validation Rules:')
-    for (const r of matchedRules) {
-      const name = r.name || r.rule_name
-      const find = r.pattern || r.find
-      const rep = r.replacement || r.replace
-      parts.push(`• ${name}: "${find}"${rep ? ` → "${rep}"` : ''}`)
-    }
+  if (matchedGuidelines.length === 0) {
+    return `${NOT_IN_GUIDE_MESSAGE}${department && department !== 'all' ? ` (Department: ${department.toUpperCase()})` : ''}`
   }
 
-  if (parts.length === 0) {
-    parts.push('No exact rule match found in the saved guidelines for that question.')
+  const parts: string[] = ['Based on the Admin AI Style Rules:']
+  for (const g of matchedGuidelines) {
+    parts.push(
+      `• [${g.department.toUpperCase()} - ${g.category}] ${g.title}\n  ${g.rule_content}${
+        g.examples ? `\n  Examples:\n  ${g.examples.replace(/\n/g, '\n  ')}` : ''
+      }`
+    )
   }
-
-  parts.push(
-    '\n(Note: Full conversational AI requires GEMINI_API_KEY to be set in environment variables — showing direct rule lookup from the Admin knowledge base.)'
-  )
 
   return parts.join('\n\n')
 }
@@ -113,97 +88,55 @@ export async function POST(request: Request) {
 
     const supabase = getGuidelinesSupabaseClient()
     let guidelines: AIStyleGuideline[] = []
-    let formattingRules: any[] = []
-    let validationRules: any[] = []
 
     if (supabase) {
-      const [gRes, fRes, vRes] = await Promise.allSettled([
-        listAIStyleGuidelines(supabase, department),
-        supabase
-          .from('formatting_rules')
-          .select('name, description, pattern, replacement, department')
-          .limit(30),
-        (() => {
-          let valQuery = supabase
-            .from('transcript_validation_rules')
-            .select('rule_name, category, find, replace, department')
-            .eq('enabled', true)
-            .limit(30)
-          if (department && department !== 'all') {
-            valQuery = valQuery.or(`department.eq.${department},department.eq.all`)
-          }
-          return valQuery
-        })(),
-      ])
+      try {
+        const res = await listAIStyleGuidelines(supabase, department)
+        guidelines = res.guidelines
+      } catch (dbErr) {
+        console.warn('Could not load ai_style_guidelines:', dbErr)
+      }
+    }
 
-      if (gRes.status === 'fulfilled') {
-        guidelines = gRes.value.guidelines
-      }
-      if (fRes.status === 'fulfilled' && fRes.value.data) {
-        formattingRules = fRes.value.data.map((r: any) => ({
-          ...r,
-          description: parseFormattingRuleMeta(r.description).cleanDescription,
-        }))
-      }
-      if (vRes.status === 'fulfilled' && vRes.value.data) {
-        validationRules = vRes.value.data
-      }
+    // If no AI Style Rules exist for this department yet, immediately tell the worker to ask Senior Editor or PMHR
+    if (guidelines.length === 0) {
+      return NextResponse.json({
+        success: true,
+        reply: NOT_IN_GUIDE_MESSAGE,
+      })
     }
 
     const apiKey = process.env.GEMINI_API_KEY
     if (!apiKey) {
       return NextResponse.json({
         success: true,
-        reply: buildKeywordFallbackReply(message, guidelines, formattingRules, validationRules),
+        reply: buildKeywordFallbackReply(message, guidelines, department),
         fallback: true,
       })
     }
 
-    const customGuidelinesText =
-      guidelines.length > 0
-        ? guidelines
-            .map(
-              (g) =>
-                `### [${g.department.toUpperCase()} - ${g.category}] ${g.title}\nRule: ${g.rule_content}${
-                  g.examples ? `\nExamples:\n${g.examples}` : ''
-                }`
-            )
-            .join('\n\n')
-        : ''
-
-    const formattingRulesText = [
-      ...formattingRules.map(
-        (r: any) =>
-          `- [${r.department || 'all'}] ${r.name}: Find "${r.pattern}" -> Replace with "${r.replacement || ''}"${
-            r.description ? ` (${r.description})` : ''
+    const customGuidelinesText = guidelines
+      .map(
+        (g) =>
+          `### [${g.department.toUpperCase()} - ${g.category}] ${g.title}\nRule: ${g.rule_content}${
+            g.examples ? `\nExamples:\n${g.examples}` : ''
           }`
-      ),
-      ...validationRules.map(
-        (r: any) =>
-          `- [${r.department || 'all'} / ${r.category}] ${r.rule_name}: Find "${r.find}" -> Replace with "${r.replace || ''}"`
-      ),
-    ].join('\n')
+      )
+      .join('\n\n')
 
     const systemPrompt = `You are the ApexScript AI Format Assistant.
-Your job is to answer questions from transcribers, workers, and editors regarding transcription formats, speaker labels, numbers, punctuation, timestamps, and style guidelines.
+Your ONLY source of truth is the OFFICIAL ADMIN AI STYLE RULES listed below.
 
-OFFICIAL APEXSCRIPT GUIDELINES (Added and managed by Admins):
-${customGuidelinesText ? customGuidelinesText : 'No custom admin guidelines uploaded yet; follow standard professional transcription practices below.'}
+OFFICIAL ADMIN AI STYLE RULES:
+${customGuidelinesText}
 
-${formattingRulesText ? `AUTOMATED SYSTEM RULES:\n${formattingRulesText}\n` : ''}
-
-DEFAULT STANDARD TRANSCRIPTION BASELINE:
-- Speaker labels: Capitalized, followed by a colon and space: "JOHN DOE: Good morning."
-- Timestamps: [HH:MM:SS] format for inaudibles and crosstalk: "[inaudible 00:04:12]".
-- Interruptions: Use an em-dash (—) without spaces for self-interruptions and false starts.
-- Numbers: Spell zero to nine, numerals for 10+ and currency ($500, £20).
-- Departments: Adhere strictly to the requested department guidelines (Senate, Conference, Broadcast, Podcast, etc.).
-
-INSTRUCTIONS:
-1. Always give priority to the Admin Guidelines above.
-2. Provide clear, direct, and ready-to-copy examples.
-3. If the user pastes a transcript snippet, review it, highlight any mistakes, and provide the corrected version.
-4. If an instruction is genuinely ambiguous or not covered, give the safest standard advice and mention that they can check with their shift editor for client-specific exceptions.`
+STRICT INSTRUCTIONS:
+1. Base your answer ONLY on the Official Admin AI Style Rules above. Do NOT use outside, general, or assumed transcription rules that are not written above.
+2. Pay close attention to the requested department (${(department || 'all').toUpperCase()}). A rule marked for a specific department (e.g., SENATE) does NOT apply to a different department (e.g., CONFERENCE) unless it is marked ALL or matches the requested department.
+3. If the format, rule, or topic the user is asking about is NOT explicitly covered in the Official Admin AI Style Rules above, DO NOT guess, invent, or give generic formatting advice. Instead, reply clearly:
+   "This format is not yet in the AI Style Guide. It's better to ask the Senior Editor or PMHR for that format."
+4. When a matching rule IS present above, provide a clear, direct answer with the exact rule and examples from the guide.
+5. If the user pastes a transcript snippet, check it ONLY against the rules listed above.`
 
     const contents: any[] = []
     if (Array.isArray(chatHistory)) {
@@ -324,9 +257,7 @@ INSTRUCTIONS:
     ) {
       return NextResponse.json({
         success: true,
-        reply:
-          buildKeywordFallbackReply(message, guidelines, formattingRules, validationRules) +
-          `\n\n(AI service is temporarily busy: ${lastErrorMsg})`,
+        reply: buildKeywordFallbackReply(message, guidelines, department),
         fallback: true,
       })
     }

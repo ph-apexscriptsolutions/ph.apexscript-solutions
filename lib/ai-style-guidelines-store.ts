@@ -15,59 +15,6 @@ export interface AIStyleGuideline {
 const STORAGE_BUCKET = 'transcripts'
 const STORAGE_PATH = 'admin/ai_style_guidelines.json'
 
-const DEFAULT_SEED_GUIDELINES: AIStyleGuideline[] = [
-  {
-    id: 1,
-    category: 'Speaker Labels',
-    department: 'all',
-    title: 'Standard Speaker Label Format',
-    rule_content: 'All speaker names must be capitalized followed by a colon and a single space.',
-    examples: 'Correct: JOHN DOE: Good morning.\nIncorrect: John Doe: Good morning / JOHN DOE - Good morning',
-    created_by: 'System',
-    created_at: new Date().toISOString(),
-  },
-  {
-    id: 2,
-    category: 'Timestamps',
-    department: 'all',
-    title: 'Inaudible & Crosstalk Timecodes',
-    rule_content: 'When speech is unclear, use [inaudible HH:MM:SS] or [crosstalk HH:MM:SS] with brackets and exact time.',
-    examples: 'Correct: We plan to [inaudible 00:14:22] next year.\nIncorrect: (inaudible 14:22) or [unclear]',
-    created_by: 'System',
-    created_at: new Date().toISOString(),
-  },
-  {
-    id: 3,
-    category: 'Numbers & Currency',
-    department: 'all',
-    title: 'Standard Numbers Rule',
-    rule_content: 'Spell out numbers zero through nine. Use numerals for 10 and above. Always use currency symbols with numerals.',
-    examples: 'Correct: We have four offices and 15 team members, spending $500.\nIncorrect: We have 4 offices and fifteen team members.',
-    created_by: 'System',
-    created_at: new Date().toISOString(),
-  },
-  {
-    id: 4,
-    category: 'Punctuation',
-    department: 'all',
-    title: 'False Starts & Self-Interruptions',
-    rule_content: 'Use an em-dash (—) without surrounding spaces when a speaker breaks off or interrupts themselves.',
-    examples: 'Correct: I thought that— well, I am not sure.\nIncorrect: I thought that -- well, I am not sure.',
-    created_by: 'System',
-    created_at: new Date().toISOString(),
-  },
-  {
-    id: 5,
-    category: 'Department Guide',
-    department: 'senate',
-    title: 'Congressional / Senate Titles',
-    rule_content: 'Always capitalize formal committee titles (Chairman, Senator, Representative, Ranking Member) when addressing members.',
-    examples: 'Correct: SENATOR SMITH: Thank you, Mr. Chairman.\nIncorrect: senator smith: thank you mr chairman',
-    created_by: 'System',
-    created_at: new Date().toISOString(),
-  },
-]
-
 export function getGuidelinesSupabaseClient(): SupabaseClient | null {
   const url = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -103,9 +50,7 @@ async function readFromStorage(supabase: SupabaseClient): Promise<AIStyleGuideli
     }
   } catch {}
 
-  // Seed default guidelines on first use
-  await writeToStorage(supabase, DEFAULT_SEED_GUIDELINES)
-  return DEFAULT_SEED_GUIDELINES
+  return []
 }
 
 async function writeToStorage(supabase: SupabaseClient, guidelines: AIStyleGuideline[]) {
