@@ -5324,12 +5324,12 @@ export default function DashboardPage() {
                       if (activeWorker?.id) fetchWorkerEditedTranscripts(activeWorker.id, assignments)
                       setIsWorkerEditedListModalOpen(true)
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-rose-600 to-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-md hover:opacity-95 transition-all"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-md transition-all"
                   >
-                    <Eye className="h-3.5 w-3.5" />
+                    <Eye className="h-3.5 w-3.5 text-slate-300" />
                     <span>Edited Transcripts</span>
                     {workerEditedTranscripts.length > 0 && (
-                      <span className="ml-0.5 rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-bold">
+                      <span className="ml-0.5 rounded-full bg-slate-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
                         {workerEditedTranscripts.length}
                       </span>
                     )}
@@ -5600,14 +5600,14 @@ export default function DashboardPage() {
                           if (activeWorker?.id) fetchWorkerEditedTranscripts(activeWorker.id, assignments)
                           setIsWorkerEditedListModalOpen(true)
                         }}
-                        className="group relative flex flex-col items-start gap-1 rounded-md border border-white/10 bg-white/5 p-2 text-left backdrop-blur-sm hover:bg-white/10 hover:border-emerald-400/40 transition-all duration-200 hover:shadow-xl hover:shadow-emerald-600/20"
+                        className="group relative flex flex-col items-start gap-1 rounded-md border border-white/10 bg-white/5 p-2 text-left backdrop-blur-sm hover:bg-white/10 hover:border-slate-400/50 transition-all duration-200 hover:shadow-xl hover:shadow-slate-900/30"
                       >
                         <div className="flex items-center justify-between w-full">
-                          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-rose-500 to-emerald-600 shadow-lg shadow-emerald-500/30 group-hover:scale-110 transition-transform duration-200">
+                          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-slate-600 to-slate-800 border border-slate-500/40 shadow-lg shadow-slate-900/30 group-hover:scale-110 transition-transform duration-200">
                             <FileCheck2 className="h-3 w-3 text-white" />
                           </div>
                           {workerEditedTranscripts.length > 0 && (
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-emerald-500 text-white text-[9px] font-bold shadow-sm">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-slate-600 text-white text-[9px] font-bold shadow-sm">
                               {workerEditedTranscripts.length}
                             </span>
                           )}
