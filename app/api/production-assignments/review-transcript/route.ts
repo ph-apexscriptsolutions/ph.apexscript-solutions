@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
+import { computeTranscriptGrade } from '@/utils/transcript-diff'
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
@@ -51,6 +52,7 @@ export async function GET(request: Request) {
         updatedAt: string | null
         reviewerNote: string | null
         reviewedBy: string | null
+        grade?: { score: number; letter: string } | null
       }> = []
 
       // 1. Check assignment-linked reviews
@@ -77,6 +79,7 @@ export async function GET(request: Request) {
               updatedAt: meta?.updatedAt || null,
               reviewerNote: meta?.reviewerNote || null,
               reviewedBy: meta?.reviewedBy || null,
+              grade: meta?.grade || null,
             })
           }
         })
@@ -107,6 +110,7 @@ export async function GET(request: Request) {
                 updatedAt: meta?.updatedAt || null,
                 reviewerNote: meta?.reviewerNote || null,
                 reviewedBy: meta?.reviewedBy || null,
+                grade: meta?.grade || null,
               })
             }
           })
@@ -232,6 +236,8 @@ export async function POST(request: Request) {
       )
     }
 
+    const computedGrade = computeTranscriptGrade(resolvedOriginal, editedText)
+
     const uploads: Array<Promise<any>> = [
       supabase.storage
         .from(BUCKET)
@@ -258,6 +264,10 @@ export async function POST(request: Request) {
                 updatedAt: new Date().toISOString(),
                 reviewedBy: reviewedBy || 'Admin',
                 reviewerNote: reviewerNote || null,
+                grade: {
+                  score: computedGrade.score,
+                  letter: computedGrade.letter,
+                },
               }),
             ],
             { type: 'application/json;charset=utf-8' }

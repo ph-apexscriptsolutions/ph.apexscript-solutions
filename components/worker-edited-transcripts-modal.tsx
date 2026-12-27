@@ -10,6 +10,7 @@ export interface WorkerEditedTranscriptItem {
   updatedAt: string | null
   reviewerNote: string | null
   reviewedBy: string | null
+  grade?: { score: number; letter: string } | null
 }
 
 interface WorkerEditedTranscriptsModalProps {
@@ -95,7 +96,22 @@ export default function WorkerEditedTranscriptsModal({
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-2xs hover:border-emerald-300 transition"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-bold text-slate-900 break-words">{item.filename}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs sm:text-sm font-bold text-slate-900 break-words">{item.filename}</p>
+                      {item.grade && typeof item.grade.score === 'number' && (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold border ${
+                            item.grade.score >= 90
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                              : item.grade.score >= 75
+                              ? 'bg-amber-50 text-amber-800 border-amber-300'
+                              : 'bg-red-50 text-red-800 border-red-300'
+                          }`}
+                        >
+                          {item.grade.score}/100 ({item.grade.letter})
+                        </span>
+                      )}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-zinc-500">
                       {item.updatedAt && (
                         <span className="inline-flex items-center gap-1">

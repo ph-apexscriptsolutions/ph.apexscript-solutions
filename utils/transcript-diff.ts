@@ -740,3 +740,155 @@ export function computeWordDiffLines(originalText: string, editedText: string): 
     },
   }
 }
+
+export interface TranscriptGradeCategory {
+  count: number
+  deduction: number
+}
+
+export interface TranscriptGrade {
+  score: number
+  letter: 'A+' | 'A' | 'B' | 'C' | 'D' | 'F'
+  totalDeduction: number
+  breakdown: {
+    speakerTermsNames: TranscriptGradeCategory
+    wordSpelling: TranscriptGradeCategory
+    punctuation: TranscriptGradeCategory
+    paragraphPosition: TranscriptGradeCategory
+  }
+}
+
+const SPEAKER_LABEL_PREFIX_REGEX = /^(?:\[[^\]]+\]|(?:Speaker\s*\d+|Host|Guest|Moderator|Interviewer|Interviewee|Operator|Q|A|[A-Z][a-zA-Z0-9.'-]{1,24}(?:\s+[A-Z][a-zA-Z0-9.'-]{1,20}){0,2})):/
+
+function stripPunctuationOnly(text: string): string {
+  return text.replace(/[^\p{L}\p{N}\s]/gu, '').trim()
+}
+
+function isSpeakerLabelSegment(text: string, isAtLineStart: boolean): boolean {
+  if (!isAtLineStart) return false
+  const trimmed = text.trim()
+  return SPEAKER_LABEL_PREFIX_REGEX.test(trimmed) || /^[A-Za-z0-9[\].\s'-]{1,28}:$/.test(trimmed)
+}
+
+function isTermOrNameWord(word: string): boolean {
+  const clean = stripOuterPunctuation(word)
+  if (!clean) return false
+  // Acronyms / mixed-case terms (EBITDA, OpEx, AI, US) or capitalized proper nouns
+  return /^[A-Z][A-Z0-9-]{1,}$/.test(clean) || /[a-z][A-Z]/.test(clean) || /^[A-Z][a-zA-Z0-9'-]{2,}$/.test(clean)
+}
+
+/**
+ * Computes a weighted 100-point quality grade from an original vs. edited transcript.
+ * Weights:
+ * - Speaker labels, technical terms & proper names: 4.0 pts (highest)
+ * - General words & spelling: 2.0 pts
+ * - Punctuation & capitalization-after-punctuation: 0.75 pts (less)
+ * - Paragraph position / reordering: 0.25 pts (very low)
+ */
+export function computeTranscriptGrade(
+  originalText: string,
+  editedText: string,
+  precomputedDiff?: WordDiffResult
+): TranscriptGrade {
+  const diff = precomputedDiff ?? computeWordDiffLines(originalText, editedText)
+
+  let speakerTermsCount = 0
+  let wordSpellingCount = 0
+  let punctuationCount = 0
+  let paragraphPosCount = 0
+
+  for (const line of diff.lines) {
+    if (!line.hasChanges) continue
+
+    if (line.paragraphKind === 'added_paragraph' || line.paragraphKind === 'removed_paragraph') {
+      paragraphPosCount += 1
+      continue
+    }
+
+    // Walk inlineSegments to pair adjacent removed + added chunks
+    const segs = line.inlineSegments
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i]
+      if (seg.type !== 'removed' && seg.type !== 'added') continue
+
+      const isAtLineStart = i === 0 || (i === 1 && !segs[0].text.trim())
+
+      // Pair removed -> (optional whitespace equal) -> added
+      let removedText = ''
+      let addedText = ''
+      if (seg.type === 'removed') {
+        removedText = seg.text.trim()
+        const next1 = segs[i + 1]
+        const next2 = segs[i + 2]
+        if (next1 && next1.type === 'added') {
+          addedText = next1.text.trim()
+          i += 1
+        } else if (next1 && next1.type === 'equal' && !next1.text.trim() && next2 && next2.type === 'added') {
+          addedText = next2.text.trim()
+          i += 2
+        }
+      } else {
+        addedText = seg.text.trim()
+      }
+
+      if (!removedText && !addedText) continue
+
+      // 1. Check speaker label change
+      if (
+        (removedText && isSpeakerLabelSegment(removedText, isAtLineStart)) ||
+        (addedText && isSpeakerLabelSegment(addedText, isAtLineStart))
+      ) {
+        speakerTermsCount += 1
+        continue
+      }
+
+      // 2. Check punctuation-only (or punctuation + casing) change
+      const remAlpha = stripPunctuationOnly(removedText).toLowerCase()
+      const addAlpha = stripPunctuationOnly(addedText).toLowerCase()
+      if (remAlpha === addAlpha) {
+        // Same words, only punctuation or casing changed
+        punctuationCount += 1
+        continue
+      }
+
+      // 3. Check if any changed word is a proper name or technical term
+      const remWords = removedText ? removedText.split(/\s+/) : []
+      const addWords = addedText ? addedText.split(/\s+/) : []
+      const hasTermOrName =
+        remWords.some((w) => isTermOrNameWord(w)) || addWords.some((w) => isTermOrNameWord(w))
+
+      if (hasTermOrName) {
+        speakerTermsCount += Math.max(1, Math.min(remWords.length || 1, addWords.length || 1))
+      } else {
+        wordSpellingCount += Math.max(remWords.length, addWords.length, 1)
+      }
+    }
+  }
+
+  const speakerTermsDeduction = Math.round(speakerTermsCount * 4.0 * 100) / 100
+  const wordSpellingDeduction = Math.round(wordSpellingCount * 2.0 * 100) / 100
+  const punctuationDeduction = Math.round(punctuationCount * 0.75 * 100) / 100
+  const paragraphPosDeduction = Math.round(paragraphPosCount * 0.25 * 100) / 100
+
+  const totalDeduction = Math.round(
+    (speakerTermsDeduction + wordSpellingDeduction + punctuationDeduction + paragraphPosDeduction) * 100
+  ) / 100
+
+  const rawScore = Math.max(0, Math.min(100, 100 - totalDeduction))
+  const score = Math.round(rawScore)
+
+  const letter: TranscriptGrade['letter'] =
+    score >= 98 ? 'A+' : score >= 93 ? 'A' : score >= 85 ? 'B' : score >= 75 ? 'C' : score >= 65 ? 'D' : 'F'
+
+  return {
+    score,
+    letter,
+    totalDeduction,
+    breakdown: {
+      speakerTermsNames: { count: speakerTermsCount, deduction: speakerTermsDeduction },
+      wordSpelling: { count: wordSpellingCount, deduction: wordSpellingDeduction },
+      punctuation: { count: punctuationCount, deduction: punctuationDeduction },
+      paragraphPosition: { count: paragraphPosCount, deduction: paragraphPosDeduction },
+    },
+  }
+}

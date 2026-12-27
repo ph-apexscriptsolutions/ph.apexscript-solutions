@@ -2,7 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from 'react'
 import { X, Loader2, Columns2, AlignLeft, Filter, Copy, Check, AlertCircle } from 'lucide-react'
-import { computeWordDiffLines, type WordDiffSegment } from '@/utils/transcript-diff'
+import { computeWordDiffLines, computeTranscriptGrade, type WordDiffSegment } from '@/utils/transcript-diff'
 
 interface TranscriptReviewModalProps {
   isOpen: boolean
@@ -97,6 +97,11 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
     return computeWordDiffLines(originalText, editedText)
   }, [originalText, editedText])
 
+  const gradeResult = useMemo(() => {
+    if (!diffResult) return null
+    return computeTranscriptGrade(originalText, editedText, diffResult)
+  }, [originalText, editedText, diffResult])
+
   const visibleLines = useMemo(() => {
     if (!diffResult) return []
     return mistakesOnly ? diffResult.lines.filter((l) => l.hasChanges) : diffResult.lines
@@ -144,6 +149,46 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {/* Scorecard Banner (Max 100) */}
+        {!loading && !error && gradeResult && (
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 bg-slate-50/90 px-5 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <div
+                className={`flex items-center gap-1.5 rounded-xl border px-3 py-1 text-xs font-extrabold shadow-2xs ${
+                  gradeResult.score >= 90
+                    ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                    : gradeResult.score >= 75
+                    ? 'bg-amber-100 border-amber-300 text-amber-900'
+                    : 'bg-red-100 border-red-300 text-red-900'
+                }`}
+              >
+                <span>Rating: {gradeResult.score} / 100</span>
+                <span className="opacity-80">({gradeResult.letter})</span>
+              </div>
+              {gradeResult.totalDeduction > 0 && (
+                <span className="text-[11px] font-medium text-slate-500">
+                  -{gradeResult.totalDeduction} pts total
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Highest impact (-4 pts each)">
+                Speaker / Terms / Names: {gradeResult.breakdown.speakerTermsNames.count} (-{gradeResult.breakdown.speakerTermsNames.deduction})
+              </span>
+              <span className="rounded-md border border-orange-200 bg-orange-50 px-2 py-0.5 text-orange-800" title="Standard impact (-2 pts each)">
+                Words / Spelling: {gradeResult.breakdown.wordSpelling.count} (-{gradeResult.breakdown.wordSpelling.deduction})
+              </span>
+              <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800" title="Lower impact (-0.75 pts each)">
+                Punctuation: {gradeResult.breakdown.punctuation.count} (-{gradeResult.breakdown.punctuation.deduction})
+              </span>
+              <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700" title="Very low impact (-0.25 pts each)">
+                Paragraph Position: {gradeResult.breakdown.paragraphPosition.count} (-{gradeResult.breakdown.paragraphPosition.deduction})
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Legend & Controls Bar */}
         {!loading && !error && diffResult && (
