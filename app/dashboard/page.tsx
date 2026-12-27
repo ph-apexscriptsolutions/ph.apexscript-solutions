@@ -5469,24 +5469,6 @@ export default function DashboardPage() {
                         </div>
                       </button>
 
-                      {/* Transcript Validation */}
-                      <button
-                        type="button"
-                        onClick={() => setShowValidationPanel(true)}
-                        className="group relative flex flex-col items-start gap-1 rounded-md border border-white/10 bg-white/5 p-2 text-left backdrop-blur-sm hover:bg-white/10 hover:border-purple-400/40 transition-all duration-200 hover:shadow-xl hover:shadow-purple-600/20"
-                      >
-                        <div className="flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-purple-500 to-violet-600 shadow-lg shadow-purple-500/30 group-hover:scale-110 transition-transform duration-200">
-                          <Check className="h-3 w-3 text-white" />
-                        </div>
-                        <div>
-                          <p className="text-[11px] font-semibold text-white">Transcript Validation</p>
-                          <p className="mt-0.5 text-[8px] leading-relaxed text-zinc-400">Check transcript for errors & issues</p>
-                        </div>
-                        <div className="absolute right-2 top-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                          <svg className="h-2.5 w-2.5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>
-                        </div>
-                      </button>
-
                       {/* Transcript Cleanup */}
                       <button
                         type="button"
@@ -7434,7 +7416,7 @@ export default function DashboardPage() {
                           <div className="flex items-center justify-between gap-2 mb-1">
                             <span className="text-xs font-semibold text-rose-800">{format.name}</span>
                             <button
-                              onClick={() => setNewFormattingRule(format)}
+                              onClick={() => setNewFormattingRule(prev => ({ ...prev, name: format.name, description: format.description, pattern: format.pattern }))}
                               className="text-[10px] bg-rose-500 text-white px-2 py-1 rounded hover:bg-rose-600 transition"
                             >
                               Use This
@@ -7576,7 +7558,15 @@ export default function DashboardPage() {
                           </span>
                         </div>
                         <p className="text-[10px] text-zinc-600 mt-1">{rule.description}</p>
-                        <code className="text-[10px] text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded mt-1 inline-block">{rule.pattern}</code>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          <code className="text-[10px] text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded inline-block">{rule.pattern}</code>
+                          {rule.replacement && (
+                            <>
+                              <span className="text-[10px] text-zinc-400">→</span>
+                              <code className="text-[10px] text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded inline-block">{rule.replacement}</code>
+                            </>
+                          )}
+                        </div>
                       </div>
                       <button
                         onClick={async () => {

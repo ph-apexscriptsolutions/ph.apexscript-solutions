@@ -37,7 +37,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing Supabase server configuration.' }, { status: 500 })
     }
 
-    const { name, description, pattern, department } = await request.json()
+    const { name, description, pattern, replacement, department } = await request.json()
 
     if (!name || !name.trim()) {
       return NextResponse.json({ error: 'Rule name is required.' }, { status: 400 })
@@ -48,16 +48,29 @@ export async function POST(request: Request) {
     }
 
     const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-    const { data, error } = await supabase
+    const basePayload = {
+      name: name.trim(),
+      description: description?.trim() || '',
+      pattern: pattern.trim(),
+      department: department?.trim() || 'all',
+    }
+
+    let { data, error } = await supabase
       .from('formatting_rules')
-      .insert([{ 
-        name: name.trim(), 
-        description: description?.trim() || '',
-        pattern: pattern.trim(),
-        department: department?.trim() || 'all'
-      }])
+      .insert([{ ...basePayload, replacement: replacement?.trim() || '' }])
       .select()
       .single()
+
+    // Fallback in case the database table does not yet have a `replacement` column
+    if (error && /replacement/i.test(error.message || '')) {
+      const retry = await supabase
+        .from('formatting_rules')
+        .insert([basePayload])
+        .select()
+        .single()
+      data = retry.data
+      error = retry.error
+    }
 
     if (error) {
       console.error('Formatting rule creation error:', error)

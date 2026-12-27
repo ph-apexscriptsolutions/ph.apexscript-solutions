@@ -3699,7 +3699,7 @@ export default function TranscriptEditor({
               ) : (
                 <ShieldCheck className="w-3.5 h-3.5" />
               )}
-              <span className="hidden sm:inline">Validate</span>
+              <span className="hidden sm:inline">Transcript Validator</span>
               {hasRunValidation && !isValidating && (
                 <span
                   className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
@@ -4457,7 +4457,7 @@ export default function TranscriptEditor({
                 ) : (
                   <ShieldCheck className="w-3.5 h-3.5" />
                 )}
-                <span>Validate</span>
+                <span>Transcript Validator</span>
                 {hasRunValidation && !isValidating && (
                   <span
                     className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
