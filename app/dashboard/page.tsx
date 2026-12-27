@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { useEffect, useState, FormEvent, useMemo, useCallback, useRef } from "react"
 import { useRouter } from "next/navigation"
 import { supabase } from "@/utils/supabase/client"
-import { FileText, HardDrive, LogOut, Calendar, X, Pencil, Save, User, ArrowLeft, Upload, UserPlus, CreditCard, Trash2, Check, Bell, AlertCircle, Tv, Mic, Headphones, FileEdit, Newspaper, Radio, Video, BookOpen, Gavel, TrendingUp, Activity, Search, Loader2, Copy, ChevronDown, ChevronUp, ChevronRight, Building2, Eye, MessageSquare, Zap, MoreVertical, Maximize2, Minimize2, ExternalLink, Laptop, Monitor, Clock, Sparkles, ClipboardPaste, Lock, Unlock } from "lucide-react"
+import { FileText, HardDrive, LogOut, Calendar, X, Pencil, Save, User, ArrowLeft, Upload, UserPlus, CreditCard, Trash2, Check, Bell, AlertCircle, Tv, Mic, Headphones, FileEdit, FileCheck2, Newspaper, Radio, Video, BookOpen, Gavel, TrendingUp, Activity, Search, Loader2, Copy, ChevronDown, ChevronUp, ChevronRight, Building2, Eye, MessageSquare, Zap, MoreVertical, Maximize2, Minimize2, ExternalLink, Laptop, Monitor, Clock, Sparkles, ClipboardPaste, Lock, Unlock } from "lucide-react"
 import { FlagIcon } from "@/components/flag-icon"
 import TranscriptCleanup from '@/components/TranscriptCleanup'
 import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat, canAutoReplaceValidationIssue, canRemoveValidationIssue, canIgnoreValidationIssue, getDisplaySuggestedCorrection, parseFormattingRuleMeta, type ValidationRuleAction } from '@/utils/transcript-validation'
@@ -11,6 +11,8 @@ import { extractRulesFromTranscriptDiff, type ExtractedTranscriptChange } from '
 import PriorityBroadcastModal from '@/components/priority-broadcast-modal'
 import AdminPriorityAnnouncementModal from '@/components/admin-priority-announcement-modal'
 import RevisionRequestModal from '@/components/revision-request-modal'
+import TranscriptReviewModal from '@/components/transcript-review-modal'
+import UploadEditedTranscriptModal from '@/components/upload-edited-transcript-modal'
 import { DashboardCardStyleModal } from '@/components/dashboard-card-style-modal'
 import FormatAssistantModal from '@/components/format-assistant-modal'
 import AIStyleGuidelinesAdminModal from '@/components/ai-style-guidelines-admin-modal'
@@ -828,6 +830,13 @@ export default function DashboardPage() {
   // Revision Request states
   const [isRevisionModalOpen, setIsRevisionModalOpen] = useState(false)
   const [revisionTargetAssignment, setRevisionTargetAssignment] = useState<any | null>(null)
+
+  // Edited Transcript / Mistake Viewer states
+  const [reviewedAssignmentIds, setReviewedAssignmentIds] = useState<Set<number>>(new Set())
+  const [isTranscriptReviewModalOpen, setIsTranscriptReviewModalOpen] = useState(false)
+  const [reviewTargetAssignment, setReviewTargetAssignment] = useState<any | null>(null)
+  const [isUploadEditedModalOpen, setIsUploadEditedModalOpen] = useState(false)
+  const [uploadEditedTargetAssignment, setUploadEditedTargetAssignment] = useState<any | null>(null)
 
   // Issue History
   const [workerValidatorIssues, setWorkerValidatorIssues] = useState<any[]>([])
@@ -4028,15 +4037,24 @@ export default function DashboardPage() {
     }
   }
 
-  const handleRequestRevision = async (assignmentId: number, reason: string, note: string) => {
+  const handleRequestRevision = async (assignmentId: number, reason: string, note: string, editedText?: string) => {
     try {
       const res = await fetch('/api/production-assignments/request-revision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assignmentId, reason, note }),
+        body: JSON.stringify({
+          assignmentId,
+          reason,
+          note,
+          editedText,
+          reviewedBy: profile?.full_name || 'Admin',
+        }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.error || 'Failed to request revision')
+      if (editedText?.trim()) {
+        setReviewedAssignmentIds((prev) => new Set(prev).add(assignmentId))
+      }
       if (activeWorker?.id) await fetchAssignments(activeWorker.id)
       setToastMessage('✅ Revision requested — worker has been notified')
       setShowToast(true)
@@ -4046,6 +4064,27 @@ export default function DashboardPage() {
       throw err
     }
   }
+
+  useEffect(() => {
+    if (!assignments || assignments.length === 0) {
+      setReviewedAssignmentIds(new Set())
+      return
+    }
+    const ids = assignments.map((a: any) => a.id).filter(Boolean).join(',')
+    if (!ids) return
+    let cancelled = false
+    fetch(`/api/production-assignments/review-transcript?assignmentIds=${ids}`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (!cancelled && Array.isArray(data.reviewedIds)) {
+          setReviewedAssignmentIds(new Set(data.reviewedIds))
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [assignments])
 
   if (loading && !user) return <div className="flex min-h-screen items-center justify-center bg-zinc-50"><p className="text-zinc-500">Loading...</p></div>
 
@@ -8536,6 +8575,14 @@ export default function DashboardPage() {
                                         <FileEdit className="h-3 w-3" /> Revise
                                       </button>
                                     )}
+                                    {(a.status === 'done' || a.status === 'needs_revision') && (
+                                      <button
+                                        onClick={() => { setUploadEditedTargetAssignment(a); setIsUploadEditedModalOpen(true); setAssignmentActionDropdown(null) }}
+                                        className="w-full px-3 py-1.5 text-left text-[10px] font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                                      >
+                                        <FileCheck2 className="h-3 w-3" /> Share Mistakes
+                                      </button>
+                                    )}
                                     {a.status !== 'cancelled' && (
                                       <button
                                         onClick={() => { cancelAssignment(a.id); setAssignmentActionDropdown(null) }}
@@ -8616,10 +8663,20 @@ export default function DashboardPage() {
 
                           {/* Mobile Action Buttons (Visible and easy to tap) */}
                           <div className="flex items-center gap-2 pt-1 border-t border-zinc-100">
+                            {reviewedAssignmentIds.has(a.id) && (
+                              <button
+                                type="button"
+                                onClick={() => { setReviewTargetAssignment(a); setIsTranscriptReviewModalOpen(true); }}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition"
+                              >
+                                <Eye className="h-3.5 w-3.5 text-white" />
+                                <span>See Mistakes</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => { setReportIssueAssignment(a); setIsCurrentAssignmentsModalOpen(false); setIsAssignmentReportIssueModalOpen(true); }}
-                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition"
+                              className={`${reviewedAssignmentIds.has(a.id) ? 'flex-1' : 'w-full'} inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition`}
                             >
                               <AlertCircle className="h-3.5 w-3.5 text-white" />
                               <span>Report Issue</span>
@@ -8630,7 +8687,7 @@ export default function DashboardPage() {
                         {/* Desktop layout: grid */}
                         <div
                           className="hidden sm:grid items-center gap-x-2"
-                          style={{ gridTemplateColumns: isAdmin && assignmentViewMode === 'admin' ? '1fr 110px 85px auto' : '1fr 110px 85px' }}
+                          style={{ gridTemplateColumns: isAdmin && assignmentViewMode === 'admin' ? '1fr 110px auto auto' : '1fr 110px auto' }}
                         >
                           {/* Col 1: Filename + badges */}
                           <div className="flex flex-col gap-1 min-w-0 pr-2">
@@ -8685,8 +8742,18 @@ export default function DashboardPage() {
                             )}
                           </div>
 
-                          {/* Col 3: Actions (Report Issue) */}
+                          {/* Col 3: Actions (See Mistakes + Report Issue) */}
                           <div className="flex items-center gap-1.5">
+                            {reviewedAssignmentIds.has(a.id) && (
+                              <button
+                                type="button"
+                                onClick={() => { setReviewTargetAssignment(a); setIsTranscriptReviewModalOpen(true); }}
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-700 px-2 py-1 text-[10px] font-semibold text-white transition shadow-2xs whitespace-nowrap"
+                                title="View edited transcript and mistakes"
+                              >
+                                <Eye className="h-3 w-3" /> Mistakes
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => { setReportIssueAssignment(a); setIsCurrentAssignmentsModalOpen(false); setIsAssignmentReportIssueModalOpen(true); }}
@@ -8714,6 +8781,14 @@ export default function DashboardPage() {
                                       className="w-full px-3 py-1.5 text-left text-[10px] font-semibold text-orange-700 hover:bg-orange-50 transition-colors flex items-center gap-1.5"
                                     >
                                       <FileEdit className="h-3 w-3" /> Revise
+                                    </button>
+                                  )}
+                                  {(a.status === 'done' || a.status === 'needs_revision') && (
+                                    <button
+                                      onClick={() => { setUploadEditedTargetAssignment(a); setIsUploadEditedModalOpen(true); setAssignmentActionDropdown(null) }}
+                                      className="w-full px-3 py-1.5 text-left text-[10px] font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors flex items-center gap-1.5 whitespace-nowrap"
+                                    >
+                                      <FileCheck2 className="h-3 w-3" /> Share Mistakes
                                     </button>
                                   )}
                                   {a.status !== 'cancelled' && (
@@ -8750,16 +8825,27 @@ export default function DashboardPage() {
                               <p className="mt-0.5 text-rose-700"><span className="font-semibold">Reason:</span> {a.revision_reason === 'incomplete_transcript' ? 'Incomplete Transcript' : a.revision_reason === 'incorrect_format' ? 'Incorrect Format' : a.revision_reason === 'transcript_inconsistencies' ? 'Transcript Inconsistencies' : a.revision_reason === 'other' ? 'Other' : a.revision_reason}</p>
                               {a.revision_note && <p className="mt-0.5 text-rose-600 italic">"{a.revision_note}"</p>}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setIsCurrentAssignmentsModalOpen(false)
-                                setIsUploadModalOpen(true)
-                              }}
-                              className="flex-shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[9.5px] font-bold hover:bg-rose-700 active:scale-95 transition-all shadow-2xs"
-                            >
-                              <Upload className="h-3 w-3" /> Re-upload File
-                            </button>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {reviewedAssignmentIds.has(a.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() => { setReviewTargetAssignment(a); setIsTranscriptReviewModalOpen(true); }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[9.5px] font-bold hover:bg-emerald-700 active:scale-95 transition-all shadow-2xs"
+                                >
+                                  <Eye className="h-3 w-3" /> See Mistakes
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsCurrentAssignmentsModalOpen(false)
+                                  setIsUploadModalOpen(true)
+                                }}
+                                className="flex-shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[9.5px] font-bold hover:bg-rose-700 active:scale-95 transition-all shadow-2xs"
+                              >
+                                <Upload className="h-3 w-3" /> Re-upload File
+                              </button>
+                            </div>
                           </div>
                         )}
                         {/* Admin-facing revision info */}
@@ -9941,6 +10027,27 @@ export default function DashboardPage() {
         onClose={() => { setIsRevisionModalOpen(false); setRevisionTargetAssignment(null) }}
         assignment={revisionTargetAssignment}
         onSubmit={handleRequestRevision}
+      />
+
+      {/* ── Worker Transcript Mistakes & Corrections Modal ── */}
+      <TranscriptReviewModal
+        isOpen={isTranscriptReviewModalOpen}
+        onClose={() => { setIsTranscriptReviewModalOpen(false); setReviewTargetAssignment(null) }}
+        assignment={reviewTargetAssignment}
+      />
+
+      {/* ── Admin Upload Edited Transcript Modal ── */}
+      <UploadEditedTranscriptModal
+        isOpen={isUploadEditedModalOpen}
+        onClose={() => { setIsUploadEditedModalOpen(false); setUploadEditedTargetAssignment(null) }}
+        assignment={uploadEditedTargetAssignment}
+        reviewedBy={profile?.full_name || 'Admin'}
+        onSaved={(savedId) => {
+          setReviewedAssignmentIds((prev) => new Set(prev).add(savedId))
+          setToastMessage('✅ Edited transcript saved — worker can now view their mistakes')
+          setShowToast(true)
+          setTimeout(() => { setShowToast(false); setToastMessage(null) }, 4000)
+        }}
       />
 
       {/* ── Bell Announcement Full View Modal ── */}

@@ -12,7 +12,7 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json()
-    const { assignmentId, reason, note } = body
+    const { assignmentId, reason, note, editedText, originalText, reviewedBy } = body
 
     if (!assignmentId || !reason) {
       return NextResponse.json({ error: 'Missing assignmentId or reason' }, { status: 400 })
@@ -47,6 +47,62 @@ export async function POST(request: Request) {
     if (updateError) {
       console.error('Revision request update error:', updateError)
       return NextResponse.json({ error: updateError.message || 'Failed to request revision' }, { status: 500 })
+    }
+
+    // If an edited transcript was attached with the revision request, archive it for the worker's mistake viewer
+    if (typeof editedText === 'string' && editedText.trim().length > 0) {
+      try {
+        const BUCKET = 'transcripts'
+        const { data: buckets } = await supabase.storage.listBuckets()
+        if (!buckets?.some((b: any) => b.name === BUCKET)) {
+          await supabase.storage.createBucket(BUCKET, { public: true })
+        }
+        const basePath = `reviews/assignment_${assignmentId}`
+        let resolvedOriginal = typeof originalText === 'string' && originalText.trim().length > 0 ? originalText : null
+        if (!resolvedOriginal) {
+          const { data: subData } = await supabase.storage.from(BUCKET).download(`${basePath}/submitted.txt`)
+          if (subData) resolvedOriginal = await subData.text()
+        }
+        if (!resolvedOriginal) {
+          const { data: origData } = await supabase.storage.from(BUCKET).download(`${basePath}/original.txt`)
+          if (origData) resolvedOriginal = await origData.text()
+        }
+        if (resolvedOriginal && resolvedOriginal.trim().length > 0) {
+          await Promise.all([
+            supabase.storage
+              .from(BUCKET)
+              .upload(`${basePath}/original.txt`, new Blob([resolvedOriginal], { type: 'text/plain;charset=utf-8' }), {
+                upsert: true,
+                contentType: 'text/plain;charset=utf-8',
+              }),
+            supabase.storage
+              .from(BUCKET)
+              .upload(`${basePath}/edited.txt`, new Blob([editedText], { type: 'text/plain;charset=utf-8' }), {
+                upsert: true,
+                contentType: 'text/plain;charset=utf-8',
+              }),
+            supabase.storage
+              .from(BUCKET)
+              .upload(
+                `${basePath}/meta.json`,
+                new Blob(
+                  [
+                    JSON.stringify({
+                      assignmentId,
+                      updatedAt: new Date().toISOString(),
+                      reviewedBy: reviewedBy || 'Admin',
+                      reviewerNote: note || null,
+                    }),
+                  ],
+                  { type: 'application/json;charset=utf-8' }
+                ),
+                { upsert: true, contentType: 'application/json;charset=utf-8' }
+              ),
+          ])
+        }
+      } catch (storageErr) {
+        console.warn('Non-fatal: failed to save edited transcript during revision request:', storageErr)
+      }
     }
 
     // Also delete the existing production_record for this file so worker can resubmit

@@ -233,7 +233,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: insertError.message || 'Failed to save production record' }, { status: 500 })
     }
 
-    // ── STEP 2: Mark the matched assignment as 'done' ──
+    // ── STEP 2: Mark the matched assignment as 'done' & save submitted transcript for QA review ──
     if (matchedAssignment?.id) {
       const { error: updateAssignmentError } = await supabase
         .from('production_assignments')
@@ -242,6 +242,29 @@ export async function POST(request: Request) {
 
       if (updateAssignmentError) {
         console.error('Failed to update assignment status to done:', updateAssignmentError)
+      }
+
+      // Save worker's submitted transcript text to Supabase Storage (if text file)
+      try {
+        const lowerName = (fileName || '').toLowerCase()
+        if (lowerName.endsWith('.txt') || file.type?.startsWith('text/')) {
+          const textContent = buffer.toString('utf-8')
+          if (textContent.trim().length > 0) {
+            const { data: buckets } = await supabase.storage.listBuckets()
+            if (!buckets?.some((b: any) => b.name === 'transcripts')) {
+              await supabase.storage.createBucket('transcripts', { public: true })
+            }
+            const basePath = `reviews/assignment_${matchedAssignment.id}`
+            await supabase.storage
+              .from('transcripts')
+              .upload(`${basePath}/submitted.txt`, new Blob([textContent], { type: 'text/plain;charset=utf-8' }), {
+                upsert: true,
+                contentType: 'text/plain;charset=utf-8',
+              })
+          }
+        }
+      } catch (storageErr) {
+        console.warn('Non-fatal: could not archive submitted transcript for review:', storageErr)
       }
     }
 

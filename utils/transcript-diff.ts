@@ -206,3 +206,212 @@ export function extractRulesFromTranscriptDiff(
 
   return Array.from(aggregated.values()).sort((a, b) => b.occurrences - a.occurrences)
 }
+
+export interface WordDiffSegment {
+  type: 'equal' | 'removed' | 'added'
+  text: string
+}
+
+export interface WordDiffLine {
+  lineNumber: number
+  hasChanges: boolean
+  /** Inline combined segments: equal + removed (red) + added (green) */
+  inlineSegments: WordDiffSegment[]
+  /** Original line segments: equal + removed (red) */
+  originalSegments: WordDiffSegment[]
+  /** Edited line segments: equal + added (green) */
+  editedSegments: WordDiffSegment[]
+}
+
+export interface WordDiffResult {
+  lines: WordDiffLine[]
+  stats: {
+    errorCount: number
+    correctionCount: number
+    changedLines: number
+    totalLines: number
+  }
+}
+
+function coalesceSegments(segments: WordDiffSegment[]): WordDiffSegment[] {
+  const merged: WordDiffSegment[] = []
+  for (const seg of segments) {
+    if (!seg.text) continue
+    const prev = merged[merged.length - 1]
+    if (prev && prev.type === seg.type) {
+      prev.text += seg.text
+    } else {
+      merged.push({ ...seg })
+    }
+  }
+  return merged
+}
+
+function diffSingleLineWords(origLine: string, editLine: string): {
+  inlineSegments: WordDiffSegment[]
+  originalSegments: WordDiffSegment[]
+  editedSegments: WordDiffSegment[]
+  errorCount: number
+  correctionCount: number
+} {
+  if (origLine === editLine) {
+    const seg: WordDiffSegment = { type: 'equal', text: origLine }
+    return {
+      inlineSegments: [seg],
+      originalSegments: [seg],
+      editedSegments: [seg],
+      errorCount: 0,
+      correctionCount: 0,
+    }
+  }
+
+  // Split into word and whitespace tokens so spacing is preserved
+  const origTokens = origLine.split(/(\s+)/).filter((t) => t.length > 0)
+  const editTokens = editLine.split(/(\s+)/).filter((t) => t.length > 0)
+
+  // Guard against extremely long lines for LCS performance
+  if (origTokens.length > MAX_TOKENS_PER_LINE_LCS * 2 || editTokens.length > MAX_TOKENS_PER_LINE_LCS * 2) {
+    return {
+      inlineSegments: [
+        ...(origLine ? [{ type: 'removed' as const, text: origLine }] : []),
+        ...(origLine && editLine ? [{ type: 'equal' as const, text: ' ' }] : []),
+        ...(editLine ? [{ type: 'added' as const, text: editLine }] : []),
+      ],
+      originalSegments: origLine ? [{ type: 'removed', text: origLine }] : [],
+      editedSegments: editLine ? [{ type: 'added', text: editLine }] : [],
+      errorCount: origLine.trim() ? 1 : 0,
+      correctionCount: editLine.trim() ? 1 : 0,
+    }
+  }
+
+  const pairs = computeLCSPairs(origTokens, editTokens, (a, b) => a === b)
+  const anchors: Array<[number, number]> = [...pairs, [origTokens.length, editTokens.length]]
+
+  const inline: WordDiffSegment[] = []
+  const origOnly: WordDiffSegment[] = []
+  const editOnly: WordDiffSegment[] = []
+  let errorCount = 0
+  let correctionCount = 0
+
+  let pO = 0
+  let pE = 0
+
+  for (const [aO, aE] of anchors) {
+    const removedChunk = origTokens.slice(pO, aO).join('')
+    const addedChunk = editTokens.slice(pE, aE).join('')
+
+    if (removedChunk.trim().length > 0) {
+      errorCount += removedChunk.trim().split(/\s+/).length
+      inline.push({ type: 'removed', text: removedChunk })
+      origOnly.push({ type: 'removed', text: removedChunk })
+    } else if (removedChunk.length > 0) {
+      origOnly.push({ type: 'equal', text: removedChunk })
+    }
+
+    if (removedChunk.trim().length > 0 && addedChunk.trim().length > 0) {
+      inline.push({ type: 'equal', text: ' ' })
+    }
+
+    if (addedChunk.trim().length > 0) {
+      correctionCount += addedChunk.trim().split(/\s+/).length
+      inline.push({ type: 'added', text: addedChunk })
+      editOnly.push({ type: 'added', text: addedChunk })
+    } else if (addedChunk.length > 0) {
+      editOnly.push({ type: 'equal', text: addedChunk })
+    }
+
+    if (aO < origTokens.length && aE < editTokens.length) {
+      const common = origTokens[aO]
+      inline.push({ type: 'equal', text: common })
+      origOnly.push({ type: 'equal', text: common })
+      editOnly.push({ type: 'equal', text: common })
+    }
+
+    pO = aO + 1
+    pE = aE + 1
+  }
+
+  return {
+    inlineSegments: coalesceSegments(inline),
+    originalSegments: coalesceSegments(origOnly),
+    editedSegments: coalesceSegments(editOnly),
+    errorCount,
+    correctionCount,
+  }
+}
+
+/**
+ * Computes line-aligned, word-level diff between a worker's original transcript
+ * and the admin/QA edited transcript for red (error) / green (correction) highlighting.
+ */
+export function computeWordDiffLines(originalText: string, editedText: string): WordDiffResult {
+  const origLines = originalText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+  const editLines = editedText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+
+  const linePairs = computeLCSPairs(origLines, editLines, (a, b) => a.trim() === b.trim())
+  const anchors: Array<[number, number]> = [...linePairs, [origLines.length, editLines.length]]
+
+  const resultLines: WordDiffLine[] = []
+  let errorCount = 0
+  let correctionCount = 0
+  let changedLines = 0
+  let lineNum = 1
+
+  let prevO = 0
+  let prevE = 0
+
+  for (const [anchorO, anchorE] of anchors) {
+    const origSlice = origLines.slice(prevO, anchorO)
+    const editSlice = editLines.slice(prevE, anchorE)
+    const maxSlice = Math.max(origSlice.length, editSlice.length)
+
+    for (let k = 0; k < maxSlice; k++) {
+      const oLine = origSlice[k] ?? ''
+      const eLine = editSlice[k] ?? ''
+      const diff = diffSingleLineWords(oLine, eLine)
+      const hasChanges = diff.errorCount > 0 || diff.correctionCount > 0
+      if (hasChanges) changedLines += 1
+      errorCount += diff.errorCount
+      correctionCount += diff.correctionCount
+
+      resultLines.push({
+        lineNumber: lineNum++,
+        hasChanges,
+        inlineSegments: diff.inlineSegments,
+        originalSegments: diff.originalSegments,
+        editedSegments: diff.editedSegments,
+      })
+    }
+
+    if (anchorO < origLines.length && anchorE < editLines.length) {
+      const oLine = origLines[anchorO]
+      const eLine = editLines[anchorE]
+      const diff = diffSingleLineWords(oLine, eLine)
+      const hasChanges = diff.errorCount > 0 || diff.correctionCount > 0
+      if (hasChanges) changedLines += 1
+      errorCount += diff.errorCount
+      correctionCount += diff.correctionCount
+
+      resultLines.push({
+        lineNumber: lineNum++,
+        hasChanges,
+        inlineSegments: diff.inlineSegments,
+        originalSegments: diff.originalSegments,
+        editedSegments: diff.editedSegments,
+      })
+    }
+
+    prevO = anchorO + 1
+    prevE = anchorE + 1
+  }
+
+  return {
+    lines: resultLines,
+    stats: {
+      errorCount,
+      correctionCount,
+      changedLines,
+      totalLines: resultLines.length,
+    },
+  }
+}

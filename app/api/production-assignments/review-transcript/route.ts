@@ -1,0 +1,193 @@
+import { NextResponse } from 'next/server'
+import { createClient } from '@supabase/supabase-js'
+
+const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL
+const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+const BUCKET = 'transcripts'
+
+function getSupabaseClient() {
+  if (!supabaseUrl || !supabaseServiceRoleKey) {
+    throw new Error('Missing Supabase configuration')
+  }
+  return createClient(supabaseUrl, supabaseServiceRoleKey)
+}
+
+async function ensureBucket(supabase: any) {
+  try {
+    const { data: buckets, error: listErr } = await supabase.storage.listBuckets()
+    if (!listErr && buckets) {
+      if (buckets.some((b: any) => b.name === BUCKET)) return
+    }
+    await supabase.storage.createBucket(BUCKET, { public: true })
+  } catch (err) {
+    console.error('Bucket ensure check error:', err)
+  }
+}
+
+async function downloadTextIfExists(supabase: any, path: string): Promise<string | null> {
+  const { data, error } = await supabase.storage.from(BUCKET).download(path)
+  if (error || !data) return null
+  return await data.text()
+}
+
+export async function GET(request: Request) {
+  try {
+    const { searchParams } = new URL(request.url)
+    const assignmentId = searchParams.get('assignmentId')
+    const assignmentIdsParam = searchParams.get('assignmentIds')
+
+    const supabase = getSupabaseClient()
+    await ensureBucket(supabase)
+
+    // Batch check which assignments have an edited transcript available
+    if (assignmentIdsParam) {
+      const ids = assignmentIdsParam
+        .split(',')
+        .map((s) => parseInt(s.trim(), 10))
+        .filter((n) => !Number.isNaN(n) && n > 0)
+        .slice(0, 100)
+
+      const reviewedIds: number[] = []
+      const submittedIds: number[] = []
+
+      await Promise.all(
+        ids.map(async (id) => {
+          const { data: files, error } = await supabase.storage
+            .from(BUCKET)
+            .list(`reviews/assignment_${id}`, { limit: 10 })
+          if (!error && files && files.length > 0) {
+            const names = new Set(files.map((f: any) => f.name))
+            if (names.has('edited.txt')) {
+              reviewedIds.push(id)
+            }
+            if (names.has('submitted.txt') || names.has('original.txt')) {
+              submittedIds.push(id)
+            }
+          }
+        })
+      )
+
+      return NextResponse.json({ reviewedIds, submittedIds })
+    }
+
+    if (!assignmentId) {
+      return NextResponse.json({ error: 'Missing assignmentId parameter' }, { status: 400 })
+    }
+
+    const basePath = `reviews/assignment_${assignmentId}`
+    const [originalText, submittedText, editedText, metaText] = await Promise.all([
+      downloadTextIfExists(supabase, `${basePath}/original.txt`),
+      downloadTextIfExists(supabase, `${basePath}/submitted.txt`),
+      downloadTextIfExists(supabase, `${basePath}/edited.txt`),
+      downloadTextIfExists(supabase, `${basePath}/meta.json`),
+    ])
+
+    let meta: any = null
+    if (metaText) {
+      try {
+        meta = JSON.parse(metaText)
+      } catch {
+        meta = null
+      }
+    }
+
+    const resolvedOriginal = originalText ?? submittedText ?? ''
+    const hasReview = editedText !== null && editedText.trim().length > 0
+    const hasSubmitted = (originalText !== null && originalText.length > 0) || (submittedText !== null && submittedText.length > 0)
+
+    return NextResponse.json({
+      hasReview,
+      hasSubmitted,
+      originalText: resolvedOriginal,
+      editedText: editedText ?? '',
+      meta,
+    })
+  } catch (err: any) {
+    console.error('Review transcript GET error:', err)
+    return NextResponse.json({ error: err.message || 'Failed to load review transcript' }, { status: 500 })
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    const body = await request.json()
+    const { assignmentId, originalText, editedText, reviewerNote, reviewedBy } = body
+
+    if (!assignmentId) {
+      return NextResponse.json({ error: 'Missing assignmentId' }, { status: 400 })
+    }
+    if (typeof editedText !== 'string' || !editedText.trim()) {
+      return NextResponse.json({ error: 'Edited transcript text is required.' }, { status: 400 })
+    }
+
+    const supabase = getSupabaseClient()
+    await ensureBucket(supabase)
+
+    const basePath = `reviews/assignment_${assignmentId}`
+
+    // Resolve original text: use provided text, or fall back to worker's auto-saved submission
+    let resolvedOriginal = typeof originalText === 'string' && originalText.trim().length > 0
+      ? originalText
+      : null
+
+    if (!resolvedOriginal) {
+      resolvedOriginal =
+        (await downloadTextIfExists(supabase, `${basePath}/submitted.txt`)) ??
+        (await downloadTextIfExists(supabase, `${basePath}/original.txt`))
+    }
+
+    if (!resolvedOriginal || !resolvedOriginal.trim()) {
+      return NextResponse.json(
+        { error: 'Worker original transcript was not found on record. Please paste or upload the worker’s original transcript as well.' },
+        { status: 400 }
+      )
+    }
+
+    const uploads: Array<Promise<any>> = [
+      supabase.storage
+        .from(BUCKET)
+        .upload(`${basePath}/original.txt`, new Blob([resolvedOriginal], { type: 'text/plain;charset=utf-8' }), {
+          upsert: true,
+          contentType: 'text/plain;charset=utf-8',
+        }),
+      supabase.storage
+        .from(BUCKET)
+        .upload(`${basePath}/edited.txt`, new Blob([editedText], { type: 'text/plain;charset=utf-8' }), {
+          upsert: true,
+          contentType: 'text/plain;charset=utf-8',
+        }),
+      supabase.storage
+        .from(BUCKET)
+        .upload(
+          `${basePath}/meta.json`,
+          new Blob(
+            [
+              JSON.stringify({
+                assignmentId,
+                updatedAt: new Date().toISOString(),
+                reviewedBy: reviewedBy || 'Admin',
+                reviewerNote: reviewerNote || null,
+              }),
+            ],
+            { type: 'application/json;charset=utf-8' }
+          ),
+          {
+            upsert: true,
+            contentType: 'application/json;charset=utf-8',
+          }
+        ),
+    ]
+
+    const results = await Promise.all(uploads)
+    for (const r of results) {
+      if (r.error) {
+        throw new Error(r.error.message || 'Failed to upload review transcript')
+      }
+    }
+
+    return NextResponse.json({ success: true })
+  } catch (err: any) {
+    console.error('Review transcript POST error:', err)
+    return NextResponse.json({ error: err.message || 'Failed to save review transcript' }, { status: 500 })
+  }
+}

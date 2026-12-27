@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState } from 'react'
-import { X, AlertTriangle, FileEdit, Loader2 } from 'lucide-react'
+import { X, AlertTriangle, FileEdit, Loader2, Upload } from 'lucide-react'
 
 const REVISION_REASONS = [
   { value: 'incomplete_transcript', label: 'Incomplete Transcript' },
@@ -14,16 +14,26 @@ interface RevisionRequestModalProps {
   isOpen: boolean
   onClose: () => void
   assignment: { id: number; filename: string; worker_id: string } | null
-  onSubmit: (assignmentId: number, reason: string, note: string) => Promise<void>
+  onSubmit: (assignmentId: number, reason: string, note: string, editedText?: string) => Promise<void>
 }
 
 export default function RevisionRequestModal({ isOpen, onClose, assignment, onSubmit }: RevisionRequestModalProps) {
   const [reason, setReason] = useState('')
   const [note, setNote] = useState('')
+  const [editedText, setEditedText] = useState('')
+  const [showEditedInput, setShowEditedInput] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   if (!isOpen || !assignment) return null
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const text = await file.text()
+    setEditedText(text)
+    setShowEditedInput(true)
+  }
 
   const handleSubmit = async () => {
     if (!reason) {
@@ -37,9 +47,11 @@ export default function RevisionRequestModal({ isOpen, onClose, assignment, onSu
     setError(null)
     setIsSubmitting(true)
     try {
-      await onSubmit(assignment.id, reason, note)
+      await onSubmit(assignment.id, reason, note, editedText.trim() || undefined)
       setReason('')
       setNote('')
+      setEditedText('')
+      setShowEditedInput(false)
       onClose()
     } catch (err: any) {
       setError(err.message || 'Failed to request revision')
@@ -51,6 +63,8 @@ export default function RevisionRequestModal({ isOpen, onClose, assignment, onSu
   const handleClose = () => {
     setReason('')
     setNote('')
+    setEditedText('')
+    setShowEditedInput(false)
     setError(null)
     onClose()
   }
@@ -107,7 +121,7 @@ export default function RevisionRequestModal({ isOpen, onClose, assignment, onSu
         </div>
 
         {/* Note textarea */}
-        <div className="mb-4">
+        <div className="mb-3">
           <label className="block text-xs font-semibold text-amber-800 mb-1.5">
             Additional Notes {reason === 'other' ? '*' : '(optional)'}
           </label>
@@ -115,9 +129,35 @@ export default function RevisionRequestModal({ isOpen, onClose, assignment, onSu
             value={note}
             onChange={(e) => { setNote(e.target.value); setError(null) }}
             placeholder="Describe the specific issue that needs to be fixed..."
-            rows={3}
+            rows={2}
             className="w-full rounded-xl border border-amber-200 bg-white px-3 py-2 text-xs text-zinc-800 placeholder-amber-300 focus:outline-none focus:ring-2 focus:ring-amber-400 focus:border-transparent resize-none"
           />
+        </div>
+
+        {/* Optional Edited Transcript attachment */}
+        <div className="mb-4 rounded-xl border border-amber-200/80 bg-white/80 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowEditedInput((v) => !v)}
+              className="text-[11px] font-semibold text-amber-900 hover:underline text-left"
+            >
+              {showEditedInput ? '▾ Hide Edited Transcript' : '▸ Attach Edited Transcript (shows red/green mistakes)'}
+            </button>
+            <label className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 cursor-pointer">
+              <Upload className="h-2.5 w-2.5" /> .txt
+              <input type="file" accept=".txt,text/plain" className="hidden" onChange={handleFileUpload} />
+            </label>
+          </div>
+          {showEditedInput && (
+            <textarea
+              value={editedText}
+              onChange={(e) => setEditedText(e.target.value)}
+              placeholder="Paste the corrected transcript here so the worker can see errors in red and corrections in green..."
+              rows={3}
+              className="mt-2 w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] text-zinc-800 focus:outline-none focus:ring-2 focus:ring-amber-400 resize-y"
+            />
+          )}
         </div>
 
         {/* Error message */}
