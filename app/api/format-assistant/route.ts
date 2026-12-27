@@ -117,41 +117,36 @@ export async function POST(request: Request) {
     let validationRules: any[] = []
 
     if (supabase) {
-      try {
-        const res = await listAIStyleGuidelines(supabase, department)
-        guidelines = res.guidelines
-      } catch (dbErr) {
-        console.warn('Could not load ai_style_guidelines:', dbErr)
-      }
-
-      try {
-        const { data: rules } = await supabase
+      const [gRes, fRes, vRes] = await Promise.allSettled([
+        listAIStyleGuidelines(supabase, department),
+        supabase
           .from('formatting_rules')
           .select('name, description, pattern, replacement, department')
-          .limit(30)
-        if (rules) {
-          formattingRules = rules.map((r: any) => ({
-            ...r,
-            description: parseFormattingRuleMeta(r.description).cleanDescription,
-          }))
-        }
-      } catch (err) {
-        console.warn('Could not load formatting_rules:', err)
-      }
+          .limit(30),
+        (() => {
+          let valQuery = supabase
+            .from('transcript_validation_rules')
+            .select('rule_name, category, find, replace, department')
+            .eq('enabled', true)
+            .limit(30)
+          if (department && department !== 'all') {
+            valQuery = valQuery.or(`department.eq.${department},department.eq.all`)
+          }
+          return valQuery
+        })(),
+      ])
 
-      try {
-        let valQuery = supabase
-          .from('transcript_validation_rules')
-          .select('rule_name, category, find, replace, department')
-          .eq('enabled', true)
-          .limit(30)
-        if (department && department !== 'all') {
-          valQuery = valQuery.or(`department.eq.${department},department.eq.all`)
-        }
-        const { data: vRules } = await valQuery
-        if (vRules) validationRules = vRules
-      } catch (err) {
-        console.warn('Could not load transcript_validation_rules:', err)
+      if (gRes.status === 'fulfilled') {
+        guidelines = gRes.value.guidelines
+      }
+      if (fRes.status === 'fulfilled' && fRes.value.data) {
+        formattingRules = fRes.value.data.map((r: any) => ({
+          ...r,
+          description: parseFormattingRuleMeta(r.description).cleanDescription,
+        }))
+      }
+      if (vRes.status === 'fulfilled' && vRes.value.data) {
+        validationRules = vRes.value.data
       }
     }
 
@@ -234,38 +229,49 @@ INSTRUCTIONS:
 
     let lastErrorStatus = 500
     let lastErrorMsg = 'Failed to generate response from Gemini AI.'
+    const MAX_ATTEMPTS = 3
+    const startTime = Date.now()
+    const BUDGET_MS = 18000
 
     const tryGenerateWithModel = async (model: string) => {
       const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
-      const response = await fetch(geminiEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          generationConfig: {
-            temperature: 0.2,
-            maxOutputTokens: 1024,
-          },
-        }),
-      })
+      try {
+        const response = await fetch(geminiEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(7500),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents,
+            generationConfig: {
+              temperature: 0.2,
+              maxOutputTokens: 1024,
+            },
+          }),
+        })
 
-      if (response.ok) {
-        const data = await response.json()
-        const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.'
-        return { ok: true as const, reply, model }
+        if (response.ok) {
+          const data = await response.json()
+          const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.'
+          return { ok: true as const, reply, model }
+        }
+
+        const errData = await response.json().catch(() => ({}))
+        const msg = errData.error?.message || lastErrorMsg
+        console.warn(`Gemini API error (${model}, ${response.status}):`, msg)
+        return { ok: false as const, status: response.status, msg }
+      } catch (err: any) {
+        const msg = err?.name === 'TimeoutError' ? 'Gemini request timed out' : (err?.message || 'Request failed')
+        console.warn(`Gemini fetch failed (${model}):`, msg)
+        return { ok: false as const, status: 504, msg }
       }
-
-      const errData = await response.json().catch(() => ({}))
-      const msg = errData.error?.message || lastErrorMsg
-      console.warn(`Gemini API error (${model}, ${response.status}):`, msg)
-      return { ok: false as const, status: response.status, msg }
     }
 
     const tried = new Set<string>()
     let shouldDiscover = false
 
     for (const model of GEMINI_MODELS) {
+      if (tried.size >= MAX_ATTEMPTS || Date.now() - startTime > BUDGET_MS) break
       tried.add(model)
       const result = await tryGenerateWithModel(model)
       if (result.ok) {
@@ -277,16 +283,18 @@ INSTRUCTIONS:
         result.status === 404 ||
         result.status === 429 ||
         result.status === 503 ||
-        /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted/i.test(result.msg)
+        result.status === 504 ||
+        /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted|timed out/i.test(result.msg)
       if (!isRetryableModelIssue) {
         break
       }
       shouldDiscover = true
     }
 
-    if (shouldDiscover) {
+    if (shouldDiscover && tried.size < MAX_ATTEMPTS && Date.now() - startTime < BUDGET_MS) {
       const discovered = await discoverAvailableGeminiModels(apiKey)
       for (const model of discovered) {
+        if (tried.size >= MAX_ATTEMPTS || Date.now() - startTime > BUDGET_MS) break
         if (tried.has(model)) continue
         tried.add(model)
         const result = await tryGenerateWithModel(model)
@@ -299,11 +307,28 @@ INSTRUCTIONS:
           result.status === 404 ||
           result.status === 429 ||
           result.status === 503 ||
-          /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted/i.test(result.msg)
+          result.status === 504 ||
+          /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted|timed out/i.test(result.msg)
         if (!isRetryableModelIssue) {
           break
         }
       }
+    }
+
+    // If AI models are temporarily overloaded or timed out, return direct rule lookup instead of failing
+    if (
+      lastErrorStatus === 429 ||
+      lastErrorStatus === 503 ||
+      lastErrorStatus === 504 ||
+      /high demand|overloaded|try again later|timed out|unavailable/i.test(lastErrorMsg)
+    ) {
+      return NextResponse.json({
+        success: true,
+        reply:
+          buildKeywordFallbackReply(message, guidelines, formattingRules, validationRules) +
+          `\n\n(AI service is temporarily busy: ${lastErrorMsg})`,
+        fallback: true,
+      })
     }
 
     return NextResponse.json({ error: lastErrorMsg }, { status: lastErrorStatus })

@@ -49,10 +49,14 @@ export default function FormatAssistantModal({ department }: { department?: stri
     if (!textToSend) setInput("")
     setLoading(true)
 
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 25000)
+
     try {
       const res = await fetch('/api/format-assistant', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: text,
           department: selectedDept,
@@ -72,15 +76,19 @@ export default function FormatAssistantModal({ department }: { department?: stri
           },
         ])
       }
-    } catch (err) {
+    } catch (err: any) {
       setMessages((prev) => [
         ...prev,
         {
           role: 'assistant',
-          content: "Network error. Please try again in a few moments.",
+          content:
+            err?.name === 'AbortError'
+              ? 'Request timed out. Please try again.'
+              : 'Network error. Please try again in a few moments.',
         },
       ])
     } finally {
+      clearTimeout(timeoutId)
       setLoading(false)
     }
   }
