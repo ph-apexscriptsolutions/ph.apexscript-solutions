@@ -806,6 +806,7 @@ export interface TranscriptGrade {
   breakdown: {
     speakerTermsNames: TranscriptGradeCategory
     wordSpelling: TranscriptGradeCategory
+    capitalization: TranscriptGradeCategory
     punctuation: TranscriptGradeCategory
     paragraphPosition: TranscriptGradeCategory
   }
@@ -847,6 +848,7 @@ export function computeTranscriptGrade(
 
   let speakerTermsCount = 0
   let wordSpellingCount = 0
+  let capitalizationCount = 0
   let punctuationCount = 0
   let paragraphPosCount = 0
 
@@ -904,12 +906,15 @@ export function computeTranscriptGrade(
         continue
       }
 
-      // 2. Check punctuation-only (or punctuation + casing) change
-      const remAlpha = stripPunctuationOnly(removedText).toLowerCase()
-      const addAlpha = stripPunctuationOnly(addedText).toLowerCase()
-      if (remAlpha === addAlpha) {
-        // Same words, only punctuation or casing changed
-        punctuationCount += 1
+      // 2. Check punctuation-only vs. capitalization change
+      const remNoPunct = stripPunctuationOnly(removedText)
+      const addNoPunct = stripPunctuationOnly(addedText)
+      if (remNoPunct.toLowerCase() === addNoPunct.toLowerCase()) {
+        if (remNoPunct !== addNoPunct) {
+          capitalizationCount += 1
+        } else {
+          punctuationCount += 1
+        }
         continue
       }
 
@@ -932,11 +937,17 @@ export function computeTranscriptGrade(
 
   const speakerTermsDeduction = Math.round(((speakerTermsCount * 4.0) / wordBaseline) * 100 * 10) / 10
   const wordSpellingDeduction = Math.round(((wordSpellingCount * 4.0) / wordBaseline) * 100 * 10) / 10
+  const capitalizationDeduction = Math.round(((capitalizationCount * 1.5) / wordBaseline) * 100 * 10) / 10
   const punctuationDeduction = Math.round(((punctuationCount * 0.6) / wordBaseline) * 100 * 10) / 10
   const paragraphPosDeduction = Math.round(((paragraphPosCount * 0.2) / wordBaseline) * 100 * 10) / 10
 
   const totalDeduction = Math.round(
-    (speakerTermsDeduction + wordSpellingDeduction + punctuationDeduction + paragraphPosDeduction) * 10
+    (speakerTermsDeduction +
+      wordSpellingDeduction +
+      capitalizationDeduction +
+      punctuationDeduction +
+      paragraphPosDeduction) *
+      10
   ) / 10
 
   const rawScore = Math.max(0, Math.min(100, 100 - totalDeduction))
@@ -952,6 +963,7 @@ export function computeTranscriptGrade(
     breakdown: {
       speakerTermsNames: { count: speakerTermsCount, deduction: speakerTermsDeduction },
       wordSpelling: { count: wordSpellingCount, deduction: wordSpellingDeduction },
+      capitalization: { count: capitalizationCount, deduction: capitalizationDeduction },
       punctuation: { count: punctuationCount, deduction: punctuationDeduction },
       paragraphPosition: { count: paragraphPosCount, deduction: paragraphPosDeduction },
     },

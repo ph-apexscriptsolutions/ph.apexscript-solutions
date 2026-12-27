@@ -174,11 +174,18 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
-              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Major error (weight 4.0)">
-                Speaker / Terms / Names: {gradeResult.breakdown.speakerTermsNames.count} (-{gradeResult.breakdown.speakerTermsNames.deduction})
+              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Major errors (weight 4.0)">
+                Major Errors (Speaker / Terms / Names / Spelling):{' '}
+                {gradeResult.breakdown.speakerTermsNames.count + gradeResult.breakdown.wordSpelling.count} (-
+                {Math.round(
+                  (gradeResult.breakdown.speakerTermsNames.deduction +
+                    gradeResult.breakdown.wordSpelling.deduction) *
+                    10
+                ) / 10}
+                )
               </span>
-              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Major error (weight 4.0)">
-                Words / Spelling: {gradeResult.breakdown.wordSpelling.count} (-{gradeResult.breakdown.wordSpelling.deduction})
+              <span className="rounded-md border border-orange-200 bg-orange-50 px-2 py-0.5 text-orange-800" title="Capitalization error (weight 1.5)">
+                Capitalization: {gradeResult.breakdown.capitalization.count} (-{gradeResult.breakdown.capitalization.deduction})
               </span>
               <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800" title="Minor error (weight 0.6)">
                 Punctuation: {gradeResult.breakdown.punctuation.count} (-{gradeResult.breakdown.punctuation.deduction})

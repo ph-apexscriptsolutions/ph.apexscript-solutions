@@ -31,7 +31,7 @@ async function downloadTextIfExists(supabase: any, path: string): Promise<string
   return await data.text()
 }
 
-const GRADE_VERSION = 3
+const GRADE_VERSION = 4
 
 async function resolveReviewMetaAndGrade(
   supabase: any,
