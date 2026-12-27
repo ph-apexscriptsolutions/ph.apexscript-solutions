@@ -395,7 +395,7 @@ export interface WordDiffSegment {
 export interface WordDiffLine {
   lineNumber: number
   hasChanges: boolean
-  paragraphKind?: 'normal' | 'added_paragraph' | 'removed_paragraph'
+  paragraphKind?: 'normal' | 'added_paragraph' | 'removed_paragraph' | 'moved_paragraph'
   /** Inline combined segments: equal + removed (red) + added (green) */
   inlineSegments: WordDiffSegment[]
   /** Original line segments: equal + removed (red) */
@@ -730,6 +730,59 @@ export function computeWordDiffLines(originalText: string, editedText: string): 
     })
   }
 
+  // Second pass: detect moved/repositioned paragraphs that appeared out-of-order
+  // (an added_paragraph matching a removed_paragraph elsewhere in the transcript)
+  const removedIndices = resultLines
+    .map((l, idx) => (l.paragraphKind === 'removed_paragraph' ? idx : -1))
+    .filter((idx) => idx !== -1)
+  const addedIndices = resultLines
+    .map((l, idx) => (l.paragraphKind === 'added_paragraph' ? idx : -1))
+    .filter((idx) => idx !== -1)
+
+  const usedRemoved = new Set<number>()
+  for (const aIdx of addedIndices) {
+    const aText = resultLines[aIdx].editedSegments.map((s) => s.text).join('')
+    let bestRIdx = -1
+    let bestSim = 0.45
+
+    for (const rIdx of removedIndices) {
+      if (usedRemoved.has(rIdx)) continue
+      const rText = resultLines[rIdx].originalSegments.map((s) => s.text).join('')
+      const sim = computeLineSimilarity(rText, aText)
+      if (sim >= bestSim) {
+        bestSim = sim
+        bestRIdx = rIdx
+      }
+    }
+
+    if (bestRIdx !== -1) {
+      usedRemoved.add(bestRIdx)
+      const rText = resultLines[bestRIdx].originalSegments.map((s) => s.text).join('')
+      const movedDiff = diffSingleLineWords(rText, aText)
+
+      // Update added line to moved_paragraph with only actual word diffs highlighted
+      resultLines[aIdx] = {
+        ...resultLines[aIdx],
+        paragraphKind: 'moved_paragraph',
+        inlineSegments: movedDiff.inlineSegments,
+        originalSegments: movedDiff.originalSegments,
+        editedSegments: movedDiff.editedSegments,
+      }
+      // Remove the duplicate removed_paragraph count & mark it as moved_source (hidden or unhighlighted)
+      resultLines[bestRIdx] = {
+        ...resultLines[bestRIdx],
+        hasChanges: false,
+        paragraphKind: 'normal',
+        inlineSegments: [{ type: 'equal', text: rText }],
+        originalSegments: [{ type: 'equal', text: rText }],
+        editedSegments: [{ type: 'equal', text: '' }],
+      }
+      errorCount = Math.max(0, errorCount - 1 + movedDiff.errorCount)
+      correctionCount = Math.max(0, correctionCount - 1 + movedDiff.correctionCount)
+      changedLines = Math.max(0, changedLines - 1)
+    }
+  }
+
   return {
     lines: resultLines,
     stats: {
@@ -800,9 +853,16 @@ export function computeTranscriptGrade(
   for (const line of diff.lines) {
     if (!line.hasChanges) continue
 
-    if (line.paragraphKind === 'added_paragraph' || line.paragraphKind === 'removed_paragraph') {
+    if (
+      line.paragraphKind === 'added_paragraph' ||
+      line.paragraphKind === 'removed_paragraph' ||
+      line.paragraphKind === 'moved_paragraph'
+    ) {
       paragraphPosCount += 1
-      continue
+      if (line.paragraphKind !== 'moved_paragraph') {
+        continue
+      }
+      // For moved_paragraph, also count any actual word/punctuation edits inside it
     }
 
     // Walk inlineSegments to pair adjacent removed + added chunks
@@ -865,14 +925,17 @@ export function computeTranscriptGrade(
     }
   }
 
-  const speakerTermsDeduction = Math.round(speakerTermsCount * 4.0 * 100) / 100
-  const wordSpellingDeduction = Math.round(wordSpellingCount * 2.0 * 100) / 100
-  const punctuationDeduction = Math.round(punctuationCount * 0.75 * 100) / 100
-  const paragraphPosDeduction = Math.round(paragraphPosCount * 0.25 * 100) / 100
+  const totalWords = editedText.trim() ? editedText.trim().split(/\s+/).length : 0
+  const wordBaseline = Math.max(totalWords, 120)
+
+  const speakerTermsDeduction = Math.round(((speakerTermsCount * 4.0) / wordBaseline) * 100 * 10) / 10
+  const wordSpellingDeduction = Math.round(((wordSpellingCount * 2.0) / wordBaseline) * 100 * 10) / 10
+  const punctuationDeduction = Math.round(((punctuationCount * 0.6) / wordBaseline) * 100 * 10) / 10
+  const paragraphPosDeduction = Math.round(((paragraphPosCount * 0.2) / wordBaseline) * 100 * 10) / 10
 
   const totalDeduction = Math.round(
-    (speakerTermsDeduction + wordSpellingDeduction + punctuationDeduction + paragraphPosDeduction) * 100
-  ) / 100
+    (speakerTermsDeduction + wordSpellingDeduction + punctuationDeduction + paragraphPosDeduction) * 10
+  ) / 10
 
   const rawScore = Math.max(0, Math.min(100, 100 - totalDeduction))
   const score = Math.round(rawScore)
