@@ -6,7 +6,34 @@ import {
 } from '@/lib/ai-style-guidelines-store'
 import { parseFormattingRuleMeta } from '@/utils/transcript-validation'
 
-const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash']
+const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3-flash-preview', 'gemini-2.5-flash']
+
+async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`)
+    if (!res.ok) return []
+    const data = await res.json()
+    const models: any[] = Array.isArray(data?.models) ? data.models : []
+    return models
+      .filter(
+        (m) =>
+          typeof m?.name === 'string' &&
+          Array.isArray(m?.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          /gemini/i.test(m.name) &&
+          !/embedding|imagen|veo|tts|audio|robotics|computer-use|image/i.test(m.name)
+      )
+      .map((m) => String(m.name).replace(/^models\//, ''))
+      .sort((a, b) => {
+        const aFlash = /flash/i.test(a) ? 0 : 1
+        const bFlash = /flash/i.test(b) ? 0 : 1
+        if (aFlash !== bFlash) return aFlash - bFlash
+        return b.localeCompare(a, undefined, { numeric: true })
+      })
+  } catch {
+    return []
+  }
+}
 
 function buildKeywordFallbackReply(
   question: string,
@@ -208,7 +235,7 @@ INSTRUCTIONS:
     let lastErrorStatus = 500
     let lastErrorMsg = 'Failed to generate response from Gemini AI.'
 
-    for (const model of GEMINI_MODELS) {
+    const tryGenerateWithModel = async (model: string) => {
       const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
       const response = await fetch(geminiEndpoint, {
         method: 'POST',
@@ -226,20 +253,56 @@ INSTRUCTIONS:
       if (response.ok) {
         const data = await response.json()
         const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.'
-        return NextResponse.json({ success: true, reply, model })
+        return { ok: true as const, reply, model }
       }
 
       const errData = await response.json().catch(() => ({}))
-      lastErrorStatus = response.status
-      lastErrorMsg = errData.error?.message || lastErrorMsg
-      console.warn(`Gemini API error (${model}, ${response.status}):`, lastErrorMsg)
+      const msg = errData.error?.message || lastErrorMsg
+      console.warn(`Gemini API error (${model}, ${response.status}):`, msg)
+      return { ok: false as const, status: response.status, msg }
+    }
 
-      // Try next fallback model on 404 or deprecated/unavailable model errors
-      if (
-        response.status !== 404 &&
-        !/no longer available|not found|deprecated|not supported/i.test(lastErrorMsg)
-      ) {
+    const tried = new Set<string>()
+    let shouldDiscover = false
+
+    for (const model of GEMINI_MODELS) {
+      tried.add(model)
+      const result = await tryGenerateWithModel(model)
+      if (result.ok) {
+        return NextResponse.json({ success: true, reply: result.reply, model: result.model })
+      }
+      lastErrorStatus = result.status
+      lastErrorMsg = result.msg
+      const isRetryableModelIssue =
+        result.status === 404 ||
+        result.status === 429 ||
+        result.status === 503 ||
+        /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted/i.test(result.msg)
+      if (!isRetryableModelIssue) {
         break
+      }
+      shouldDiscover = true
+    }
+
+    if (shouldDiscover) {
+      const discovered = await discoverAvailableGeminiModels(apiKey)
+      for (const model of discovered) {
+        if (tried.has(model)) continue
+        tried.add(model)
+        const result = await tryGenerateWithModel(model)
+        if (result.ok) {
+          return NextResponse.json({ success: true, reply: result.reply, model: result.model })
+        }
+        lastErrorStatus = result.status
+        lastErrorMsg = result.msg
+        const isRetryableModelIssue =
+          result.status === 404 ||
+          result.status === 429 ||
+          result.status === 503 ||
+          /no longer available|not found|deprecated|not supported|high demand|overloaded|try again later|unavailable|resource exhausted/i.test(result.msg)
+        if (!isRetryableModelIssue) {
+          break
+        }
       }
     }
 
