@@ -6,6 +6,7 @@ import { useEffect, useState, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { supabase } from '@/utils/supabase/client'
 import TranscriptEditor from '@/components/TranscriptEditor'
+import FormatAssistantModal from '@/components/format-assistant-modal'
 import {
   ArrowLeft,
   FileEdit,
@@ -236,6 +237,7 @@ function TranscriptEditorContent() {
           initialSlot={initialSlot}
         />
       </main>
+      <FormatAssistantModal department={profile?.department || 'conference'} />
     </div>
   )
 }

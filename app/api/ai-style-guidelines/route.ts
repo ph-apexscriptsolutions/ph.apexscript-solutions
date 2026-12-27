@@ -1,39 +1,23 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
-
-const supabaseUrl = process.env.SUPABASE_URL
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
+import {
+  createAIStyleGuideline,
+  deleteAIStyleGuideline,
+  getGuidelinesSupabaseClient,
+  listAIStyleGuidelines,
+} from '@/lib/ai-style-guidelines-store'
 
 export async function GET(request: Request) {
   try {
-    if (!supabaseUrl || !supabaseServiceRoleKey) {
+    const supabase = getGuidelinesSupabaseClient()
+    if (!supabase) {
       return NextResponse.json({ error: 'Missing Supabase server configuration.' }, { status: 500 })
     }
 
     const { searchParams } = new URL(request.url)
     const department = searchParams.get('department')
 
-    const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-    let query = supabase
-      .from('ai_style_guidelines')
-      .select('*')
-      .order('id', { ascending: false })
-
-    if (department && department !== 'all') {
-      query = query.or(`department.eq.${department},department.eq.all`)
-    }
-
-    const { data, error } = await query
-
-    if (error) {
-      // Table might not exist yet if migration hasn't been run
-      if (error.code === '42P01') {
-        return NextResponse.json({ success: true, guidelines: [], note: 'Table not created yet' })
-      }
-      return NextResponse.json({ error: error.message }, { status: 500 })
-    }
-
-    return NextResponse.json({ success: true, guidelines: data || [] })
+    const { guidelines, storageFallback } = await listAIStyleGuidelines(supabase, department)
+    return NextResponse.json({ success: true, guidelines, storageFallback })
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Failed to fetch guidelines' }, { status: 500 })
   }
@@ -41,7 +25,8 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    if (!supabaseUrl || !supabaseServiceRoleKey) {
+    const supabase = getGuidelinesSupabaseClient()
+    if (!supabase) {
       return NextResponse.json({ error: 'Missing Supabase server configuration.' }, { status: 500 })
     }
 
@@ -55,28 +40,16 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Rule content / explanation is required.' }, { status: 400 })
     }
 
-    const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-    const { data, error } = await supabase
-      .from('ai_style_guidelines')
-      .insert([
-        {
-          category: category || 'General',
-          department: department || 'all',
-          title: title.trim(),
-          rule_content: rule_content.trim(),
-          examples: examples ? examples.trim() : null,
-          created_by: created_by || 'Admin',
-          updated_at: new Date().toISOString(),
-        },
-      ])
-      .select()
-      .single()
+    const { guideline, storageFallback } = await createAIStyleGuideline(supabase, {
+      category,
+      department,
+      title,
+      rule_content,
+      examples,
+      created_by,
+    })
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 })
-    }
-
-    return NextResponse.json({ success: true, guideline: data })
+    return NextResponse.json({ success: true, guideline, storageFallback })
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Failed to add guideline' }, { status: 500 })
   }
@@ -84,28 +57,21 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    if (!supabaseUrl || !supabaseServiceRoleKey) {
+    const supabase = getGuidelinesSupabaseClient()
+    if (!supabase) {
       return NextResponse.json({ error: 'Missing Supabase server configuration.' }, { status: 500 })
     }
 
     const { searchParams } = new URL(request.url)
-    const id = searchParams.get('id')
+    const idParam = searchParams.get('id')
+    const id = idParam ? Number(idParam) : NaN
 
-    if (!id) {
-      return NextResponse.json({ error: 'ID is required.' }, { status: 400 })
+    if (!idParam || Number.isNaN(id)) {
+      return NextResponse.json({ error: 'Valid numeric ID is required.' }, { status: 400 })
     }
 
-    const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-    const { error } = await supabase
-      .from('ai_style_guidelines')
-      .delete()
-      .eq('id', id)
-
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 })
-    }
-
-    return NextResponse.json({ success: true })
+    const { storageFallback } = await deleteAIStyleGuideline(supabase, id)
+    return NextResponse.json({ success: true, storageFallback })
   } catch (err: any) {
     return NextResponse.json({ error: err.message || 'Failed to delete guideline' }, { status: 500 })
   }

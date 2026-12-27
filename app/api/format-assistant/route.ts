@@ -1,73 +1,166 @@
 import { NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
+import {
+  type AIStyleGuideline,
+  getGuidelinesSupabaseClient,
+  listAIStyleGuidelines,
+} from '@/lib/ai-style-guidelines-store'
+import { parseFormattingRuleMeta } from '@/utils/transcript-validation'
 
-const supabaseUrl = process.env.SUPABASE_URL
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
+const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash']
+
+function buildKeywordFallbackReply(
+  question: string,
+  guidelines: AIStyleGuideline[],
+  formattingRules: any[],
+  validationRules: any[]
+): string {
+  const tokens = question
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3)
+
+  const scoreText = (text: string) => {
+    const lower = text.toLowerCase()
+    return tokens.reduce((acc, tok) => (lower.includes(tok) ? acc + 1 : acc), 0)
+  }
+
+  const matchedGuidelines = guidelines
+    .map((g) => ({
+      item: g,
+      score: scoreText(`${g.title} ${g.category} ${g.rule_content} ${g.examples || ''}`),
+    }))
+    .filter((x) => x.score > 0 || tokens.length === 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((x) => x.item)
+
+  const matchedRules = [...formattingRules, ...validationRules]
+    .map((r) => ({
+      item: r,
+      score: scoreText(`${r.name || r.rule_name || ''} ${r.pattern || r.find || ''} ${r.replacement || r.replace || ''} ${r.description || ''}`),
+    }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((x) => x.item)
+
+  const parts: string[] = []
+  if (matchedGuidelines.length > 0) {
+    parts.push('Here are the matching Admin AI Style Guidelines:')
+    for (const g of matchedGuidelines) {
+      parts.push(
+        `• [${g.department.toUpperCase()} - ${g.category}] ${g.title}\n  ${g.rule_content}${
+          g.examples ? `\n  Examples:\n  ${g.examples.replace(/\n/g, '\n  ')}` : ''
+        }`
+      )
+    }
+  }
+  if (matchedRules.length > 0) {
+    parts.push('Matching Formatting / Validation Rules:')
+    for (const r of matchedRules) {
+      const name = r.name || r.rule_name
+      const find = r.pattern || r.find
+      const rep = r.replacement || r.replace
+      parts.push(`• ${name}: "${find}"${rep ? ` → "${rep}"` : ''}`)
+    }
+  }
+
+  if (parts.length === 0) {
+    parts.push('No exact rule match found in the saved guidelines for that question.')
+  }
+
+  parts.push(
+    '\n(Note: Full conversational AI requires GEMINI_API_KEY to be set in environment variables — showing direct rule lookup from the Admin knowledge base.)'
+  )
+
+  return parts.join('\n\n')
+}
 
 export async function POST(request: Request) {
   try {
-    const apiKey = process.env.GEMINI_API_KEY
-    if (!apiKey) {
-      return NextResponse.json(
-        { error: 'Gemini API key is not configured. Please add GEMINI_API_KEY in your environment variables.' },
-        { status: 500 }
-      )
-    }
-
     const { message, department, chatHistory } = await request.json()
 
     if (!message || typeof message !== 'string' || !message.trim()) {
       return NextResponse.json({ error: 'Message cannot be empty.' }, { status: 400 })
     }
 
-    // 1. Fetch live admin-added AI style guidelines from database
-    let customGuidelinesText = ''
-    if (supabaseUrl && supabaseServiceRoleKey) {
-      try {
-        const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-        let query = supabase.from('ai_style_guidelines').select('*')
-        if (department && department !== 'all') {
-          query = query.or(`department.eq.${department},department.eq.all`)
-        }
-        const { data: guidelines } = await query
+    const supabase = getGuidelinesSupabaseClient()
+    let guidelines: AIStyleGuideline[] = []
+    let formattingRules: any[] = []
+    let validationRules: any[] = []
 
-        if (guidelines && guidelines.length > 0) {
-          customGuidelinesText = guidelines
+    if (supabase) {
+      try {
+        const res = await listAIStyleGuidelines(supabase, department)
+        guidelines = res.guidelines
+      } catch (dbErr) {
+        console.warn('Could not load ai_style_guidelines:', dbErr)
+      }
+
+      try {
+        const { data: rules } = await supabase
+          .from('formatting_rules')
+          .select('name, description, pattern, replacement, department')
+          .limit(30)
+        if (rules) {
+          formattingRules = rules.map((r: any) => ({
+            ...r,
+            description: parseFormattingRuleMeta(r.description).cleanDescription,
+          }))
+        }
+      } catch (err) {
+        console.warn('Could not load formatting_rules:', err)
+      }
+
+      try {
+        let valQuery = supabase
+          .from('transcript_validation_rules')
+          .select('rule_name, category, find, replace, department')
+          .eq('enabled', true)
+          .limit(30)
+        if (department && department !== 'all') {
+          valQuery = valQuery.or(`department.eq.${department},department.eq.all`)
+        }
+        const { data: vRules } = await valQuery
+        if (vRules) validationRules = vRules
+      } catch (err) {
+        console.warn('Could not load transcript_validation_rules:', err)
+      }
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY
+    if (!apiKey) {
+      return NextResponse.json({
+        success: true,
+        reply: buildKeywordFallbackReply(message, guidelines, formattingRules, validationRules),
+        fallback: true,
+      })
+    }
+
+    const customGuidelinesText =
+      guidelines.length > 0
+        ? guidelines
             .map(
-              (g: any) =>
+              (g) =>
                 `### [${g.department.toUpperCase()} - ${g.category}] ${g.title}\nRule: ${g.rule_content}${
                   g.examples ? `\nExamples:\n${g.examples}` : ''
                 }`
             )
             .join('\n\n')
-        }
-      } catch (dbErr) {
-        console.warn('Could not load ai_style_guidelines:', dbErr)
-      }
-    }
+        : ''
 
-    // 2. Fetch active regex/find-replace formatting rules
-    let formattingRulesText = ''
-    if (supabaseUrl && supabaseServiceRoleKey) {
-      try {
-        const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
-        const { data: rules } = await supabase
-          .from('formatting_rules')
-          .select('name, description, pattern, replacement, department')
-          .limit(30)
-
-        if (rules && rules.length > 0) {
-          formattingRulesText = rules
-            .map(
-              (r: any) =>
-                `- [${r.department || 'all'}] ${r.name}: Find "${r.pattern}" -> Replace with "${r.replacement || ''}" (${r.description || ''})`
-            )
-            .join('\n')
-        }
-      } catch (err) {
-        console.warn('Could not load formatting_rules:', err)
-      }
-    }
+    const formattingRulesText = [
+      ...formattingRules.map(
+        (r: any) =>
+          `- [${r.department || 'all'}] ${r.name}: Find "${r.pattern}" -> Replace with "${r.replacement || ''}"${
+            r.description ? ` (${r.description})` : ''
+          }`
+      ),
+      ...validationRules.map(
+        (r: any) =>
+          `- [${r.department || 'all'} / ${r.category}] ${r.rule_name}: Find "${r.find}" -> Replace with "${r.replace || ''}"`
+      ),
+    ].join('\n')
 
     const systemPrompt = `You are the ApexScript AI Format Assistant.
 Your job is to answer questions from transcribers, workers, and editors regarding transcription formats, speaker labels, numbers, punctuation, timestamps, and style guidelines.
@@ -90,7 +183,6 @@ INSTRUCTIONS:
 3. If the user pastes a transcript snippet, review it, highlight any mistakes, and provide the corrected version.
 4. If an instruction is genuinely ambiguous or not covered, give the safest standard advice and mention that they can check with their shift editor for client-specific exceptions.`
 
-    // Format chat history
     const contents: any[] = []
     if (Array.isArray(chatHistory)) {
       for (const msg of chatHistory.slice(-10)) {
@@ -103,43 +195,52 @@ INSTRUCTIONS:
       }
     }
 
-    const userPrompt = department && department !== 'all'
-      ? `[Current Department Context: ${department.toUpperCase()}]\n${message}`
-      : message
+    const userPrompt =
+      department && department !== 'all'
+        ? `[Current Department Context: ${department.toUpperCase()}]\n${message}`
+        : message
 
     contents.push({
       role: 'user',
       parts: [{ text: userPrompt }],
     })
 
-    const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`
+    let lastErrorStatus = 500
+    let lastErrorMsg = 'Failed to generate response from Gemini AI.'
 
-    const response = await fetch(geminiEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 1024,
-        },
-      }),
-    })
+    for (const model of GEMINI_MODELS) {
+      const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
+      const response = await fetch(geminiEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: {
+            temperature: 0.2,
+            maxOutputTokens: 1024,
+          },
+        }),
+      })
 
-    if (!response.ok) {
+      if (response.ok) {
+        const data = await response.json()
+        const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.'
+        return NextResponse.json({ success: true, reply, model })
+      }
+
       const errData = await response.json().catch(() => ({}))
-      console.error('Gemini API Error:', errData)
-      return NextResponse.json(
-        { error: errData.error?.message || 'Failed to generate response from Gemini AI.' },
-        { status: response.status }
-      )
+      lastErrorStatus = response.status
+      lastErrorMsg = errData.error?.message || lastErrorMsg
+      console.warn(`Gemini API error (${model}, ${response.status}):`, lastErrorMsg)
+
+      // Try next fallback model only on 404 / model-not-found errors
+      if (response.status !== 404) {
+        break
+      }
     }
 
-    const data = await response.json()
-    const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.'
-
-    return NextResponse.json({ success: true, reply })
+    return NextResponse.json({ error: lastErrorMsg }, { status: lastErrorStatus })
   } catch (error: any) {
     console.error('Format Assistant API Error:', error)
     return NextResponse.json({ error: error.message || 'Internal server error.' }, { status: 500 })
