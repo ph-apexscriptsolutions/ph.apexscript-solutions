@@ -7,6 +7,7 @@ import { FileText, HardDrive, LogOut, Calendar, X, Pencil, Save, User, ArrowLeft
 import { FlagIcon } from "@/components/flag-icon"
 import TranscriptCleanup from '@/components/TranscriptCleanup'
 import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat, canAutoReplaceValidationIssue, canRemoveValidationIssue, canIgnoreValidationIssue, getDisplaySuggestedCorrection, parseFormattingRuleMeta, type ValidationRuleAction } from '@/utils/transcript-validation'
+import { extractRulesFromTranscriptDiff, type ExtractedTranscriptChange } from '@/utils/transcript-diff'
 import PriorityBroadcastModal from '@/components/priority-broadcast-modal'
 import AdminPriorityAnnouncementModal from '@/components/admin-priority-announcement-modal'
 import RevisionRequestModal from '@/components/revision-request-modal'
@@ -879,6 +880,13 @@ export default function DashboardPage() {
   }>({ name: "", description: "", pattern: "", replacement: "", department: "all", actions: ["replace", "ignore"] })
   const [sampleTextForDetection, setSampleTextForDetection] = useState("")
   const [detectedFormats, setDetectedFormats] = useState<any[]>([])
+  const [formatRulesModalTab, setFormatRulesModalTab] = useState<'manage' | 'learn'>('manage')
+  const [diffOriginalTranscript, setDiffOriginalTranscript] = useState("")
+  const [diffEditedTranscript, setDiffEditedTranscript] = useState("")
+  const [diffDepartment, setDiffDepartment] = useState("all")
+  const [extractedDiffRules, setExtractedDiffRules] = useState<ExtractedTranscriptChange[]>([])
+  const [hasRunDiffCompare, setHasRunDiffCompare] = useState(false)
+  const [isSavingDiffRules, setIsSavingDiffRules] = useState(false)
   const [isUploadingStyleGuide, setIsUploadingStyleGuide] = useState<string | null>(null)
   const [isDeletingStyleGuide, setIsDeletingStyleGuide] = useState<string | null>(null)
   const [editingNote, setEditingNote] = useState<{ department: string; value: string } | null>(null)
@@ -7332,7 +7340,7 @@ export default function DashboardPage() {
       {/* ── Formatting Rules Admin Modal ── */}
       {isFormattingRulesAdminModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-md animate-fade-in">
-          <div className="bg-gradient-to-b from-rose-50 to-white border border-rose-200/60 backdrop-blur-xl shadow-[0_8px_60px_rgba(244,63,94,0.12)] rounded-3xl w-full max-w-xl p-4 relative max-h-[90vh] flex flex-col overflow-hidden animate-scale-up">
+          <div className="bg-gradient-to-b from-rose-50 to-white border border-rose-200/60 backdrop-blur-xl shadow-[0_8px_60px_rgba(244,63,94,0.12)] rounded-3xl w-full max-w-3xl p-4 relative max-h-[90vh] flex flex-col overflow-hidden animate-scale-up">
 
             <button 
               onClick={() => setIsFormattingRulesAdminModalOpen(false)} 
@@ -7348,12 +7356,389 @@ export default function DashboardPage() {
               </div>
               <div>
                 <h3 className="text-base font-bold bg-gradient-to-r from-rose-600 via-pink-500 to-rose-600 bg-clip-text text-transparent">Manage Format Rules</h3>
-                <p className="text-[10px] text-zinc-500">Add, edit, or remove transcript formatting rules</p>
+                <p className="text-[10px] text-zinc-500">Add rules manually or compare a worker&apos;s transcript against an edited version</p>
               </div>
+            </div>
+
+            {/* Modal Mode Tabs */}
+            <div className="flex items-center gap-2 mb-3 flex-shrink-0 bg-white/80 p-1 rounded-xl border border-rose-200/70">
+              <button
+                type="button"
+                onClick={() => setFormatRulesModalTab('manage')}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  formatRulesModalTab === 'manage'
+                    ? 'bg-gradient-to-r from-rose-500 to-pink-600 text-white shadow-sm'
+                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-rose-50'
+                }`}
+              >
+                Manual Format Rules ({formattingRules.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFormatRulesModalTab('learn')}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                  formatRulesModalTab === 'learn'
+                    ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-sm'
+                    : 'text-zinc-600 hover:text-zinc-900 hover:bg-purple-50'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Learn from Edited Transcript</span>
+              </button>
             </div>
 
             {/* Content */}
             <div className="flex-1 overflow-y-auto space-y-3">
+              {formatRulesModalTab === 'learn' ? (
+                <div className="space-y-3">
+                  {/* Department & Instructions */}
+                  <div className="bg-white border border-purple-200 rounded-xl p-3 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-zinc-800">Compare Original vs. Edited Transcript</h4>
+                        <p className="text-[10px] text-zinc-500">
+                          Paste the worker&apos;s raw transcript and your edited version. The validator will automatically extract formatting fixes and technical terms.
+                        </p>
+                      </div>
+                      <select
+                        value={diffDepartment}
+                        onChange={(e) => setDiffDepartment(e.target.value)}
+                        className="border border-purple-200 rounded-lg px-2.5 py-1.5 text-xs text-zinc-800 bg-purple-50/40 font-semibold outline-none focus:border-purple-500 shrink-0"
+                      >
+                        <option value="all">All Departments</option>
+                        <option value="conference">Conference / Earnings Call</option>
+                        <option value="senate">Senate Hearing / Political</option>
+                        <option value="academics">Academics</option>
+                        <option value="broadcast">Broadcast</option>
+                        <option value="podcast">Podcast</option>
+                        <option value="medical">Medical</option>
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-[10px] font-bold text-rose-700 uppercase tracking-wider block mb-1">
+                          1. Worker&apos;s Original Transcript
+                        </label>
+                        <textarea
+                          value={diffOriginalTranscript}
+                          onChange={(e) => setDiffOriginalTranscript(e.target.value)}
+                          placeholder="Paste the worker's unedited transcript here..."
+                          className="w-full border border-rose-200 rounded-lg px-3 py-2 text-xs text-zinc-800 font-mono outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 min-h-[140px] resize-y bg-rose-50/20"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block mb-1">
+                          2. Edited / Corrected Transcript
+                        </label>
+                        <textarea
+                          value={diffEditedTranscript}
+                          onChange={(e) => setDiffEditedTranscript(e.target.value)}
+                          placeholder="Paste the corrected/edited transcript here..."
+                          className="w-full border border-emerald-200 rounded-lg px-3 py-2 text-xs text-zinc-800 font-mono outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 min-h-[140px] resize-y bg-emerald-50/20"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!diffOriginalTranscript.trim() || !diffEditedTranscript.trim()) {
+                            alert('Please paste both the original transcript and the edited transcript.')
+                            return
+                          }
+                          const found = extractRulesFromTranscriptDiff(diffOriginalTranscript, diffEditedTranscript)
+                          setExtractedDiffRules(found)
+                          setHasRunDiffCompare(true)
+                        }}
+                        className="flex-1 rounded-lg bg-gradient-to-r from-purple-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white shadow-md shadow-purple-500/25 hover:from-purple-700 hover:to-indigo-700 transition-all cursor-pointer"
+                      >
+                        Compare &amp; Detect Changes
+                      </button>
+                      {(diffOriginalTranscript || diffEditedTranscript || hasRunDiffCompare) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDiffOriginalTranscript('')
+                            setDiffEditedTranscript('')
+                            setExtractedDiffRules([])
+                            setHasRunDiffCompare(false)
+                          }}
+                          className="px-3 py-2 rounded-lg border border-zinc-200 text-xs font-semibold text-zinc-600 hover:bg-zinc-50 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Extracted Changes Checklist */}
+                  {hasRunDiffCompare && (
+                    <div className="bg-white border border-purple-200 rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-xs font-bold text-zinc-800">
+                          Detected Differences ({extractedDiffRules.length})
+                        </h4>
+                        {extractedDiffRules.length > 0 && (
+                          <div className="flex items-center gap-2 text-[10px]">
+                            <button
+                              type="button"
+                              onClick={() => setExtractedDiffRules((prev) => prev.map((r) => ({ ...r, selected: true })))}
+                              className="text-purple-700 font-semibold hover:underline cursor-pointer"
+                            >
+                              Select All
+                            </button>
+                            <span className="text-zinc-300">|</span>
+                            <button
+                              type="button"
+                              onClick={() => setExtractedDiffRules((prev) => prev.map((r) => ({ ...r, selected: false })))}
+                              className="text-zinc-500 font-semibold hover:underline cursor-pointer"
+                            >
+                              Deselect All
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {extractedDiffRules.length === 0 ? (
+                        <p className="text-xs text-zinc-500 text-center py-6">
+                          No formatting or word-level differences were detected between the two transcripts.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                            {extractedDiffRules.map((item) => (
+                              <div
+                                key={item.id}
+                                className={`rounded-xl border p-2.5 text-xs space-y-2 transition-all ${
+                                  item.selected ? 'border-purple-300 bg-purple-50/30' : 'border-zinc-200 bg-zinc-50/50 opacity-60'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-zinc-800">
+                                    <input
+                                      type="checkbox"
+                                      checked={item.selected}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked
+                                        setExtractedDiffRules((prev) =>
+                                          prev.map((r) => (r.id === item.id ? { ...r, selected: checked } : r))
+                                        )
+                                      }}
+                                      className="h-4 w-4 rounded text-purple-600 border-zinc-300"
+                                    />
+                                    <span className="text-[11px]">{item.ruleName}</span>
+                                    {item.occurrences > 1 && (
+                                      <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 font-bold">
+                                        {item.occurrences}x
+                                      </span>
+                                    )}
+                                  </label>
+
+                                  {/* Save Target Toggle */}
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExtractedDiffRules((prev) =>
+                                          prev.map((r) =>
+                                            r.id === item.id ? { ...r, suggestedTarget: 'format_rule' } : r
+                                          )
+                                        )
+                                      }
+                                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer ${
+                                        item.suggestedTarget === 'format_rule'
+                                          ? 'bg-rose-600 text-white border-rose-600'
+                                          : 'bg-white text-zinc-600 border-zinc-200'
+                                      }`}
+                                    >
+                                      Format Rule
+                                    </button>
+                                    {item.editedText && !item.editedText.includes(' ') && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExtractedDiffRules((prev) =>
+                                            prev.map((r) =>
+                                              r.id === item.id ? { ...r, suggestedTarget: 'dictionary' } : r
+                                            )
+                                          )
+                                        }
+                                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer ${
+                                          item.suggestedTarget === 'dictionary'
+                                            ? 'bg-blue-600 text-white border-blue-600'
+                                            : 'bg-white text-zinc-600 border-zinc-200'
+                                        }`}
+                                      >
+                                        Technical Dictionary
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  <code className="bg-red-50 text-red-700 border border-red-200 px-1.5 py-0.5 rounded">
+                                    {item.originalText}
+                                  </code>
+                                  <span className="text-zinc-400">→</span>
+                                  {item.editedText ? (
+                                    <code className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                      {item.editedText}
+                                    </code>
+                                  ) : (
+                                    <span className="bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded font-semibold text-[10px]">
+                                      Removed
+                                    </span>
+                                  )}
+
+                                  {item.suggestedTarget === 'format_rule' && (
+                                    <div className="ml-auto flex items-center gap-1">
+                                      {(['replace', 'remove', 'ignore'] as const).map((act) => {
+                                        const on = item.actions.includes(act)
+                                        return (
+                                          <button
+                                            key={act}
+                                            type="button"
+                                            onClick={() =>
+                                              setExtractedDiffRules((prev) =>
+                                                prev.map((r) => {
+                                                  if (r.id !== item.id) return r
+                                                  const next = on
+                                                    ? r.actions.filter((a) => a !== act)
+                                                    : [...r.actions, act]
+                                                  return next.length > 0 ? { ...r, actions: next } : r
+                                                })
+                                              )
+                                            }
+                                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold capitalize border cursor-pointer ${
+                                              on
+                                                ? act === 'replace'
+                                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                                  : act === 'remove'
+                                                  ? 'bg-rose-600 text-white border-rose-600'
+                                                  : 'bg-zinc-700 text-white border-zinc-700'
+                                                : 'bg-white text-zinc-400 border-zinc-200'
+                                            }`}
+                                          >
+                                            {act}
+                                          </button>
+                                        )
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isSavingDiffRules || extractedDiffRules.filter((r) => r.selected).length === 0}
+                            onClick={async () => {
+                              const chosen = extractedDiffRules.filter((r) => r.selected)
+                              if (chosen.length === 0) return
+                              setIsSavingDiffRules(true)
+                              let savedFormatCount = 0
+                              let savedDictCount = 0
+                              try {
+                                for (const item of chosen) {
+                                  if (item.suggestedTarget === 'dictionary' && item.editedText) {
+                                    const { error: dictErr } = await supabase
+                                      .from('custom_dictionary')
+                                      .upsert(
+                                        {
+                                          term: item.editedText,
+                                          category: 'general',
+                                          department: diffDepartment,
+                                          enabled: true,
+                                        },
+                                        { onConflict: 'term,department' }
+                                      )
+                                    if (!dictErr) {
+                                      savedDictCount++
+                                    } else {
+                                      // Fallback insert if unique index not present
+                                      const retry = await supabase.from('custom_dictionary').insert({
+                                        term: item.editedText,
+                                        category: 'general',
+                                        department: diffDepartment,
+                                        enabled: true,
+                                      })
+                                      if (!retry.error) savedDictCount++
+                                    }
+                                  } else {
+                                    const res = await fetch('/api/formatting-rules', {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({
+                                        name: item.ruleName,
+                                        description: `Learned from edited transcript (${item.occurrences}x)`,
+                                        pattern: item.originalText,
+                                        replacement: item.actions.includes('remove') && !item.actions.includes('replace') ? '' : item.editedText,
+                                        department: diffDepartment,
+                                        actions: item.actions,
+                                      }),
+                                    })
+                                    if (res.ok) savedFormatCount++
+                                  }
+                                }
+
+                                await fetchFormattingRules()
+                                const { data: newRules, error: rulesError } = await supabase
+                                  .from('formatting_rules')
+                                  .select('*')
+                                if (!rulesError && newRules) {
+                                  const formattingRulesMapped = newRules.map((r: any) => {
+                                    const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                                    return {
+                                      id: r.id,
+                                      rule_name: r.name,
+                                      department: r.department,
+                                      category: 'formatting',
+                                      find: r.pattern,
+                                      replace: r.replacement || '',
+                                      description: cleanDescription,
+                                      actions,
+                                      enabled: true,
+                                      is_regex: false,
+                                    }
+                                  })
+                                  setValidationRules((prev) => [
+                                    ...prev.filter((r) => r.category !== 'formatting'),
+                                    ...formattingRulesMapped,
+                                  ])
+                                }
+
+                                setToastMessage(
+                                  `✅ Saved ${savedFormatCount} Format Rule(s) and ${savedDictCount} Technical Dictionary term(s)!`
+                                )
+                                setShowToast(true)
+                                setTimeout(() => { setShowToast(false); setToastMessage(null) }, 3500)
+                                setExtractedDiffRules([])
+                                setHasRunDiffCompare(false)
+                                setDiffOriginalTranscript('')
+                                setDiffEditedTranscript('')
+                                setFormatRulesModalTab('manage')
+                              } catch (err: any) {
+                                alert('Failed to save some rules: ' + (err?.message || 'Unknown error'))
+                              } finally {
+                                setIsSavingDiffRules(false)
+                              }
+                            }}
+                            className="w-full rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-2.5 text-xs font-bold text-white shadow-md shadow-emerald-500/25 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-50 transition-all cursor-pointer"
+                          >
+                            {isSavingDiffRules
+                              ? 'Saving to Validator...'
+                              : `Save ${extractedDiffRules.filter((r) => r.selected).length} Selected Rule(s) to Validator`}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
               {/* Format Detection */}
               <div className="bg-white border border-rose-200 rounded-xl p-3">
                 <h4 className="text-xs font-semibold text-zinc-700 mb-2">Detect Format from Sample Text</h4>
@@ -7697,6 +8082,8 @@ export default function DashboardPage() {
                   )})
                 )}
               </div>
+                </>
+              )}
             </div>
 
             {/* Footer */}
