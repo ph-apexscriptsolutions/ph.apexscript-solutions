@@ -239,21 +239,41 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
             </div>
           ) : viewMode === 'inline' ? (
             <div className="rounded-xl border border-zinc-200 bg-white divide-y divide-zinc-100 shadow-2xs">
-              {visibleLines.map((line) => (
-                <div
-                  key={line.lineNumber}
-                  className={`flex gap-3 px-4 py-2.5 text-[13px] leading-relaxed ${
-                    line.hasChanges ? 'bg-amber-50/25' : ''
-                  }`}
-                >
-                  <span className="w-8 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5">
-                    {line.lineNumber}
-                  </span>
-                  <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
-                    {renderSegments(line.inlineSegments)}
+              {visibleLines.map((line) => {
+                const isAddedPara = line.paragraphKind === 'added_paragraph'
+                const isRemovedPara = line.paragraphKind === 'removed_paragraph'
+                return (
+                  <div
+                    key={line.lineNumber}
+                    className={`flex gap-3 px-4 py-2.5 text-[13px] leading-relaxed ${
+                      isAddedPara
+                        ? 'border-l-4 border-l-emerald-500 bg-emerald-50/40'
+                        : isRemovedPara
+                        ? 'border-l-4 border-l-red-500 bg-red-50/40'
+                        : line.hasChanges
+                        ? 'bg-amber-50/25'
+                        : ''
+                    }`}
+                  >
+                    <span className="w-8 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5">
+                      {line.lineNumber}
+                    </span>
+                    <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
+                      {isAddedPara && (
+                        <span className="inline-flex items-center rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[10px] font-bold text-emerald-800 mr-2 align-middle">
+                          Corrected Paragraph
+                        </span>
+                      )}
+                      {isRemovedPara && (
+                        <span className="inline-flex items-center rounded-full bg-red-100 border border-red-300 px-2 py-0.5 text-[10px] font-bold text-red-800 mr-2 align-middle">
+                          Removed Paragraph
+                        </span>
+                      )}
+                      {renderSegments(line.inlineSegments)}
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           ) : (
             <div className="rounded-xl border border-zinc-200 bg-white overflow-hidden shadow-2xs">
@@ -266,29 +286,43 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
                 </div>
               </div>
               <div className="divide-y divide-zinc-100">
-                {visibleLines.map((line) => (
-                  <div
-                    key={line.lineNumber}
-                    className={`grid grid-cols-1 md:grid-cols-2 ${line.hasChanges ? 'bg-amber-50/20' : ''}`}
-                  >
-                    <div className="flex gap-2.5 px-4 py-2.5 text-[13px] leading-relaxed md:border-r border-zinc-100">
-                      <span className="w-7 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5">
-                        {line.lineNumber}
-                      </span>
-                      <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
-                        {renderSegments(line.originalSegments)}
+                {visibleLines.map((line) => {
+                  const isAddedPara = line.paragraphKind === 'added_paragraph'
+                  const isRemovedPara = line.paragraphKind === 'removed_paragraph'
+                  return (
+                    <div
+                      key={line.lineNumber}
+                      className={`grid grid-cols-1 md:grid-cols-2 ${line.hasChanges ? 'bg-amber-50/20' : ''}`}
+                    >
+                      <div className={`flex gap-2.5 px-4 py-2.5 text-[13px] leading-relaxed md:border-r border-zinc-100 ${isRemovedPara ? 'bg-red-50/40' : ''}`}>
+                        <span className="w-7 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5">
+                          {line.lineNumber}
+                        </span>
+                        <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
+                          {isRemovedPara && (
+                            <span className="inline-flex items-center rounded-full bg-red-100 border border-red-300 px-2 py-0.5 text-[10px] font-bold text-red-800 mr-2 align-middle">
+                              Removed Paragraph
+                            </span>
+                          )}
+                          {renderSegments(line.originalSegments)}
+                        </div>
+                      </div>
+                      <div className={`flex gap-2.5 px-4 py-2.5 text-[13px] leading-relaxed border-t md:border-t-0 border-zinc-100 ${isAddedPara ? 'bg-emerald-50/40' : ''}`}>
+                        <span className="w-7 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5 md:hidden">
+                          {line.lineNumber}
+                        </span>
+                        <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
+                          {isAddedPara && (
+                            <span className="inline-flex items-center rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[10px] font-bold text-emerald-800 mr-2 align-middle">
+                              Corrected Paragraph
+                            </span>
+                          )}
+                          {renderSegments(line.editedSegments)}
+                        </div>
                       </div>
                     </div>
-                    <div className="flex gap-2.5 px-4 py-2.5 text-[13px] leading-relaxed border-t md:border-t-0 border-zinc-100">
-                      <span className="w-7 shrink-0 select-none text-right font-mono text-[11px] text-zinc-400 pt-0.5 md:hidden">
-                        {line.lineNumber}
-                      </span>
-                      <div className="flex-1 text-slate-800 whitespace-pre-wrap break-words">
-                        {renderSegments(line.editedSegments)}
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}

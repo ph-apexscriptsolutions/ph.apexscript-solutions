@@ -1,7 +1,7 @@
 'use client'
 
-import React from 'react'
-import { X, Eye, FileCheck2, Loader2, Calendar } from 'lucide-react'
+import React, { useState } from 'react'
+import { X, Eye, FileCheck2, Loader2, Calendar, Trash2 } from 'lucide-react'
 
 export interface WorkerEditedTranscriptItem {
   reviewPath: string
@@ -18,7 +18,9 @@ interface WorkerEditedTranscriptsModalProps {
   items: WorkerEditedTranscriptItem[]
   loading?: boolean
   workerName?: string
+  isAdmin?: boolean
   onSelectReview: (item: WorkerEditedTranscriptItem) => void
+  onDeleteReview?: (item: WorkerEditedTranscriptItem) => Promise<void> | void
 }
 
 export default function WorkerEditedTranscriptsModal({
@@ -27,9 +29,24 @@ export default function WorkerEditedTranscriptsModal({
   items,
   loading = false,
   workerName,
+  isAdmin = false,
   onSelectReview,
+  onDeleteReview,
 }: WorkerEditedTranscriptsModalProps) {
+  const [deletingPath, setDeletingPath] = useState<string | null>(null)
+
   if (!isOpen) return null
+
+  const handleDelete = async (item: WorkerEditedTranscriptItem) => {
+    if (!isAdmin || !onDeleteReview) return
+    if (!confirm(`Delete edited transcript "${item.filename}"? This cannot be undone.`)) return
+    setDeletingPath(item.reviewPath)
+    try {
+      await onDeleteReview(item)
+    } finally {
+      setDeletingPath(null)
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-[65] flex items-center justify-center p-4 bg-black/60 backdrop-blur-md">
@@ -94,14 +111,32 @@ export default function WorkerEditedTranscriptsModal({
                       </p>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onSelectReview(item)}
-                    className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition"
-                  >
-                    <Eye className="h-3.5 w-3.5" />
-                    See Mistakes
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onSelectReview(item)}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      See Mistakes
+                    </button>
+                    {isAdmin && onDeleteReview && (
+                      <button
+                        type="button"
+                        disabled={deletingPath === item.reviewPath}
+                        onClick={() => handleDelete(item)}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-red-600 hover:bg-red-700 px-2.5 py-1.5 text-xs font-bold text-white shadow-sm transition disabled:opacity-50"
+                        title="Delete edited transcript (Admin only)"
+                      >
+                        {deletingPath === item.reviewPath ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        Delete
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

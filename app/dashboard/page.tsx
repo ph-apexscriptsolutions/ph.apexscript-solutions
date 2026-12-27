@@ -10142,6 +10142,7 @@ export default function DashboardPage() {
         items={workerEditedTranscripts}
         loading={isLoadingEditedTranscripts}
         workerName={activeWorker?.full_name}
+        isAdmin={isAdmin}
         onSelectReview={(item) => {
           setIsWorkerEditedListModalOpen(false)
           setReviewTargetAssignment({
@@ -10151,6 +10152,34 @@ export default function DashboardPage() {
             revision_note: item.reviewerNote,
           })
           setIsTranscriptReviewModalOpen(true)
+        }}
+        onDeleteReview={async (item) => {
+          if (!isAdmin || !user?.id) return
+          const res = await fetch('/api/production-assignments/review-transcript', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              reviewPath: item.reviewPath,
+              assignmentId: item.assignmentId,
+              requesterId: user.id,
+            }),
+          })
+          const data = await res.json()
+          if (!res.ok) {
+            alert(data.error || 'Failed to delete edited transcript')
+            return
+          }
+          setWorkerEditedTranscripts((prev) => prev.filter((x) => x.reviewPath !== item.reviewPath))
+          if (item.assignmentId) {
+            setReviewedAssignmentIds((prev) => {
+              const next = new Set(prev)
+              next.delete(item.assignmentId!)
+              return next
+            })
+          }
+          setToastMessage('🗑️ Edited transcript deleted')
+          setShowToast(true)
+          setTimeout(() => { setShowToast(false); setToastMessage(null) }, 3000)
         }}
       />
 

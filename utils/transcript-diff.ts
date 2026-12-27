@@ -215,6 +215,7 @@ export interface WordDiffSegment {
 export interface WordDiffLine {
   lineNumber: number
   hasChanges: boolean
+  paragraphKind?: 'normal' | 'added_paragraph' | 'removed_paragraph'
   /** Inline combined segments: equal + removed (red) + added (green) */
   inlineSegments: WordDiffSegment[]
   /** Original line segments: equal + removed (red) */
@@ -247,6 +248,103 @@ function coalesceSegments(segments: WordDiffSegment[]): WordDiffSegment[] {
   return merged
 }
 
+function getWordSet(line: string): Set<string> {
+  const words = line
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+  return new Set(words)
+}
+
+function computeLineSimilarity(a: string, b: string): number {
+  const ta = a.trim()
+  const tb = b.trim()
+  if (!ta && !tb) return 1
+  if (!ta || !tb) return 0
+  if (ta === tb) return 1
+
+  const setA = getWordSet(ta)
+  const setB = getWordSet(tb)
+  if (setA.size === 0 && setB.size === 0) return 1
+  if (setA.size === 0 || setB.size === 0) return 0
+
+  let intersection = 0
+  for (const w of setA) {
+    if (setB.has(w)) intersection++
+  }
+  const union = setA.size + setB.size - intersection
+  return union === 0 ? 0 : intersection / union
+}
+
+/**
+ * Aligns lines between original and edited text using similarity-aware DP
+ * so inserted, deleted, or moved paragraphs do not shift and interleave unrelated paragraphs.
+ */
+function alignLinesBySimilarity(
+  origLines: string[],
+  editLines: string[]
+): Array<{ origIdx: number | null; editIdx: number | null }> {
+  const m = origLines.length
+  const n = editLines.length
+
+  // If huge number of lines, fall back to exact LCS first
+  if (m * n > 250000) {
+    const pairs = computeLCSPairs(origLines, editLines, (a, b) => a.trim() === b.trim())
+    const anchors: Array<[number, number]> = [...pairs, [m, n]]
+    const out: Array<{ origIdx: number | null; editIdx: number | null }> = []
+    let pO = 0
+    let pE = 0
+    for (const [aO, aE] of anchors) {
+      while (pO < aO) out.push({ origIdx: pO++, editIdx: null })
+      while (pE < aE) out.push({ origIdx: null, editIdx: pE++ })
+      if (aO < m && aE < n) {
+        out.push({ origIdx: aO, editIdx: aE })
+      }
+      pO = aO + 1
+      pE = aE + 1
+    }
+    return out
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0))
+
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      let best = Math.max(dp[i + 1][j], dp[i][j + 1])
+      const sim = computeLineSimilarity(origLines[i], editLines[j])
+      if (sim >= 0.35) {
+        const matchScore = (origLines[i].trim() === editLines[j].trim() ? 2.5 : 1 + sim) + dp[i + 1][j + 1]
+        if (matchScore > best) best = matchScore
+      }
+      dp[i][j] = best
+    }
+  }
+
+  const aligned: Array<{ origIdx: number | null; editIdx: number | null }> = []
+  let i = 0
+  let j = 0
+  while (i < m && j < n) {
+    const sim = computeLineSimilarity(origLines[i], editLines[j])
+    const matchScore = sim >= 0.35 ? (origLines[i].trim() === editLines[j].trim() ? 2.5 : 1 + sim) + dp[i + 1][j + 1] : -1
+    if (sim >= 0.35 && matchScore >= dp[i + 1][j] && matchScore >= dp[i][j + 1]) {
+      aligned.push({ origIdx: i, editIdx: j })
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      aligned.push({ origIdx: i, editIdx: null })
+      i++
+    } else {
+      aligned.push({ origIdx: null, editIdx: j })
+      j++
+    }
+  }
+  while (i < m) aligned.push({ origIdx: i++, editIdx: null })
+  while (j < n) aligned.push({ origIdx: null, editIdx: j++ })
+
+  return aligned
+}
+
 function diffSingleLineWords(origLine: string, editLine: string): {
   inlineSegments: WordDiffSegment[]
   originalSegments: WordDiffSegment[]
@@ -269,18 +367,51 @@ function diffSingleLineWords(origLine: string, editLine: string): {
   const origTokens = origLine.split(/(\s+)/).filter((t) => t.length > 0)
   const editTokens = editLine.split(/(\s+)/).filter((t) => t.length > 0)
 
-  // Guard against extremely long lines for LCS performance
-  if (origTokens.length > MAX_TOKENS_PER_LINE_LCS * 2 || editTokens.length > MAX_TOKENS_PER_LINE_LCS * 2) {
+  // If very long paragraph (> 600 tokens), split by sentence boundaries first so word diff stays fast & accurate
+  if (origTokens.length > 600 || editTokens.length > 600) {
+    const origSentences = origLine.split(/(?<=[.!?])\s+/)
+    const editSentences = editLine.split(/(?<=[.!?])\s+/)
+    const alignedSentences = alignLinesBySimilarity(origSentences, editSentences)
+
+    const inline: WordDiffSegment[] = []
+    const origOnly: WordDiffSegment[] = []
+    const editOnly: WordDiffSegment[] = []
+    let errorCount = 0
+    let correctionCount = 0
+
+    for (let sIdx = 0; sIdx < alignedSentences.length; sIdx++) {
+      const pair = alignedSentences[sIdx]
+      const oS = pair.origIdx !== null ? origSentences[pair.origIdx] : ''
+      const eS = pair.editIdx !== null ? editSentences[pair.editIdx] : ''
+      if (oS && eS) {
+        const sub = diffSingleLineWords(oS, eS)
+        inline.push(...sub.inlineSegments)
+        origOnly.push(...sub.originalSegments)
+        editOnly.push(...sub.editedSegments)
+        errorCount += sub.errorCount
+        correctionCount += sub.correctionCount
+      } else if (oS) {
+        errorCount += oS.trim().split(/\s+/).length
+        inline.push({ type: 'removed', text: oS })
+        origOnly.push({ type: 'removed', text: oS })
+      } else if (eS) {
+        correctionCount += eS.trim().split(/\s+/).length
+        inline.push({ type: 'added', text: eS })
+        editOnly.push({ type: 'added', text: eS })
+      }
+      if (sIdx < alignedSentences.length - 1) {
+        inline.push({ type: 'equal', text: ' ' })
+        if (oS) origOnly.push({ type: 'equal', text: ' ' })
+        if (eS) editOnly.push({ type: 'equal', text: ' ' })
+      }
+    }
+
     return {
-      inlineSegments: [
-        ...(origLine ? [{ type: 'removed' as const, text: origLine }] : []),
-        ...(origLine && editLine ? [{ type: 'equal' as const, text: ' ' }] : []),
-        ...(editLine ? [{ type: 'added' as const, text: editLine }] : []),
-      ],
-      originalSegments: origLine ? [{ type: 'removed', text: origLine }] : [],
-      editedSegments: editLine ? [{ type: 'added', text: editLine }] : [],
-      errorCount: origLine.trim() ? 1 : 0,
-      correctionCount: editLine.trim() ? 1 : 0,
+      inlineSegments: coalesceSegments(inline),
+      originalSegments: coalesceSegments(origOnly),
+      editedSegments: coalesceSegments(editOnly),
+      errorCount,
+      correctionCount,
     }
   }
 
@@ -341,15 +472,14 @@ function diffSingleLineWords(origLine: string, editLine: string): {
 }
 
 /**
- * Computes line-aligned, word-level diff between a worker's original transcript
+ * Computes similarity-aligned, word-level diff between a worker's original transcript
  * and the admin/QA edited transcript for red (error) / green (correction) highlighting.
  */
 export function computeWordDiffLines(originalText: string, editedText: string): WordDiffResult {
   const origLines = originalText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
   const editLines = editedText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
 
-  const linePairs = computeLCSPairs(origLines, editLines, (a, b) => a.trim() === b.trim())
-  const anchors: Array<[number, number]> = [...linePairs, [origLines.length, editLines.length]]
+  const aligned = alignLinesBySimilarity(origLines, editLines)
 
   const resultLines: WordDiffLine[] = []
   let errorCount = 0
@@ -357,52 +487,67 @@ export function computeWordDiffLines(originalText: string, editedText: string): 
   let changedLines = 0
   let lineNum = 1
 
-  let prevO = 0
-  let prevE = 0
+  for (const pair of aligned) {
+    const oLine = pair.origIdx !== null ? origLines[pair.origIdx] : ''
+    const eLine = pair.editIdx !== null ? editLines[pair.editIdx] : ''
 
-  for (const [anchorO, anchorE] of anchors) {
-    const origSlice = origLines.slice(prevO, anchorO)
-    const editSlice = editLines.slice(prevE, anchorE)
-    const maxSlice = Math.max(origSlice.length, editSlice.length)
-
-    for (let k = 0; k < maxSlice; k++) {
-      const oLine = origSlice[k] ?? ''
-      const eLine = editSlice[k] ?? ''
-      const diff = diffSingleLineWords(oLine, eLine)
-      const hasChanges = diff.errorCount > 0 || diff.correctionCount > 0
-      if (hasChanges) changedLines += 1
-      errorCount += diff.errorCount
-      correctionCount += diff.correctionCount
-
+    // Skip blank-only unmatched lines
+    if (!oLine.trim() && !eLine.trim()) {
       resultLines.push({
         lineNumber: lineNum++,
-        hasChanges,
-        inlineSegments: diff.inlineSegments,
-        originalSegments: diff.originalSegments,
-        editedSegments: diff.editedSegments,
+        hasChanges: false,
+        paragraphKind: 'normal',
+        inlineSegments: [{ type: 'equal', text: '' }],
+        originalSegments: [{ type: 'equal', text: '' }],
+        editedSegments: [{ type: 'equal', text: '' }],
       })
+      continue
     }
 
-    if (anchorO < origLines.length && anchorE < editLines.length) {
-      const oLine = origLines[anchorO]
-      const eLine = editLines[anchorE]
-      const diff = diffSingleLineWords(oLine, eLine)
-      const hasChanges = diff.errorCount > 0 || diff.correctionCount > 0
-      if (hasChanges) changedLines += 1
-      errorCount += diff.errorCount
-      correctionCount += diff.correctionCount
-
+    // Whole added / reordered paragraph (no matching original paragraph)
+    if (pair.origIdx === null && eLine.trim()) {
+      correctionCount += 1
+      changedLines += 1
       resultLines.push({
         lineNumber: lineNum++,
-        hasChanges,
-        inlineSegments: diff.inlineSegments,
-        originalSegments: diff.originalSegments,
-        editedSegments: diff.editedSegments,
+        hasChanges: true,
+        paragraphKind: 'added_paragraph',
+        inlineSegments: [{ type: 'equal', text: eLine }],
+        originalSegments: [],
+        editedSegments: [{ type: 'equal', text: eLine }],
       })
+      continue
     }
 
-    prevO = anchorO + 1
-    prevE = anchorE + 1
+    // Whole removed / replaced paragraph (no matching edited paragraph)
+    if (pair.editIdx === null && oLine.trim()) {
+      errorCount += 1
+      changedLines += 1
+      resultLines.push({
+        lineNumber: lineNum++,
+        hasChanges: true,
+        paragraphKind: 'removed_paragraph',
+        inlineSegments: [{ type: 'equal', text: oLine }],
+        originalSegments: [{ type: 'equal', text: oLine }],
+        editedSegments: [],
+      })
+      continue
+    }
+
+    const diff = diffSingleLineWords(oLine, eLine)
+    const hasChanges = diff.errorCount > 0 || diff.correctionCount > 0
+    if (hasChanges) changedLines += 1
+    errorCount += diff.errorCount
+    correctionCount += diff.correctionCount
+
+    resultLines.push({
+      lineNumber: lineNum++,
+      hasChanges,
+      paragraphKind: 'normal',
+      inlineSegments: diff.inlineSegments,
+      originalSegments: diff.originalSegments,
+      editedSegments: diff.editedSegments,
+    })
   }
 
   return {

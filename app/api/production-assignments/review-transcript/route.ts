@@ -282,3 +282,57 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: err.message || 'Failed to save review transcript' }, { status: 500 })
   }
 }
+
+export async function DELETE(request: Request) {
+  try {
+    const body = await request.json()
+    const { reviewPath, assignmentId, requesterId } = body
+
+    if (!requesterId) {
+      return NextResponse.json({ error: 'Unauthorized: missing requesterId' }, { status: 401 })
+    }
+
+    const supabase = getSupabaseClient()
+
+    // Verify requester is an admin
+    const { data: profile, error: profileErr } = await supabase
+      .from('worker_profiles')
+      .select('role')
+      .eq('id', requesterId)
+      .single()
+
+    const role = profile?.role
+    const isAdmin =
+      role === 'admin' ||
+      role === 'project_manager' ||
+      role === 'project_manager_human_resource'
+
+    if (profileErr || !isAdmin) {
+      return NextResponse.json({ error: 'Forbidden: only admins can delete edited transcripts.' }, { status: 403 })
+    }
+
+    if (!reviewPath && !assignmentId) {
+      return NextResponse.json({ error: 'Missing reviewPath or assignmentId' }, { status: 400 })
+    }
+
+    const basePath =
+      reviewPath && typeof reviewPath === 'string' && reviewPath.startsWith('reviews/')
+        ? reviewPath.replace(/\.\./g, '')
+        : `reviews/assignment_${assignmentId}`
+
+    // Remove edited transcript files (keep submitted.txt if assignment-linked so admin can re-upload later)
+    const filesToDelete = basePath.startsWith('reviews/worker_')
+      ? [`${basePath}/edited.txt`, `${basePath}/original.txt`, `${basePath}/meta.json`, `${basePath}/submitted.txt`]
+      : [`${basePath}/edited.txt`, `${basePath}/original.txt`, `${basePath}/meta.json`]
+
+    const { error: removeErr } = await supabase.storage.from(BUCKET).remove(filesToDelete)
+    if (removeErr) {
+      throw new Error(removeErr.message || 'Failed to delete edited transcript')
+    }
+
+    return NextResponse.json({ success: true })
+  } catch (err: any) {
+    console.error('Review transcript DELETE error:', err)
+    return NextResponse.json({ error: err.message || 'Failed to delete edited transcript' }, { status: 500 })
+  }
+}
