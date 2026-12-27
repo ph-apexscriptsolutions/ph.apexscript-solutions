@@ -948,7 +948,7 @@ export default function DashboardPage() {
         // Add formatting rules from Admin Hub
         if (!formattingError && formattingRulesData) {
           combinedRules = [...combinedRules, ...formattingRulesData.map((r: any) => {
-            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+            const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(r.description, r.actions)
             return {
               id: r.id,
               rule_name: r.name,
@@ -959,7 +959,8 @@ export default function DashboardPage() {
               description: cleanDescription,
               actions,
               enabled: true,
-              is_regex: false
+              is_regex: isRegex || r.is_regex || false,
+              regex_case_sensitive: regexCaseSensitive || false,
             }
           })]
         } else if (formattingError) {
@@ -7674,6 +7675,11 @@ export default function DashboardPage() {
                                       className="h-4 w-4 rounded text-purple-600 border-zinc-300"
                                     />
                                     <span className="text-[11px]">{item.ruleName}</span>
+                                    {item.isRegex && (
+                                      <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-bold">
+                                        Sentence Pattern
+                                      </span>
+                                    )}
                                     {item.occurrences > 1 && (
                                       <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 font-bold">
                                         {item.occurrences}x
@@ -7724,12 +7730,12 @@ export default function DashboardPage() {
 
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                   <code className="bg-red-50 text-red-700 border border-red-200 px-1.5 py-0.5 rounded">
-                                    {item.originalText}
+                                    {item.exampleFrom || item.originalText}
                                   </code>
                                   <span className="text-zinc-400">→</span>
                                   {item.editedText ? (
                                     <code className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded">
-                                      {item.editedText}
+                                      {item.exampleTo || item.editedText}
                                     </code>
                                   ) : (
                                     <span className="bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded font-semibold text-[10px]">
@@ -7813,16 +7819,21 @@ export default function DashboardPage() {
                                       if (!retry.error) savedDictCount++
                                     }
                                   } else {
+                                    const exampleNote = item.exampleFrom && item.exampleTo
+                                      ? ` | Example: "${item.exampleFrom}" → "${item.exampleTo}"`
+                                      : ''
                                     const res = await fetch('/api/formatting-rules', {
                                       method: 'POST',
                                       headers: { 'Content-Type': 'application/json' },
                                       body: JSON.stringify({
                                         name: item.ruleName,
-                                        description: `Learned from edited transcript (${item.occurrences}x)`,
+                                        description: `Learned from edited transcript (${item.occurrences}x)${exampleNote}`,
                                         pattern: item.originalText,
                                         replacement: item.actions.includes('remove') && !item.actions.includes('replace') ? '' : item.editedText,
                                         department: diffDepartment,
                                         actions: item.actions,
+                                        isRegex: item.isRegex || false,
+                                        regexCaseSensitive: item.regexCaseSensitive || false,
                                       }),
                                     })
                                     if (res.ok) savedFormatCount++
@@ -7835,7 +7846,7 @@ export default function DashboardPage() {
                                   .select('*')
                                 if (!rulesError && newRules) {
                                   const formattingRulesMapped = newRules.map((r: any) => {
-                                    const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                                    const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(r.description, r.actions)
                                     return {
                                       id: r.id,
                                       rule_name: r.name,
@@ -7846,7 +7857,8 @@ export default function DashboardPage() {
                                       description: cleanDescription,
                                       actions,
                                       enabled: true,
-                                      is_regex: false,
+                                      is_regex: isRegex || r.is_regex || false,
+                                      regex_case_sensitive: regexCaseSensitive || false,
                                     }
                                   })
                                   setValidationRules((prev) => [
@@ -8099,7 +8111,7 @@ export default function DashboardPage() {
                           .select('*')
                         if (!rulesError && newRules) {
                           const formattingRulesMapped = newRules.map((r: any) => {
-                            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                            const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(r.description, r.actions)
                             return {
                               id: r.id,
                               rule_name: r.name,
@@ -8110,7 +8122,8 @@ export default function DashboardPage() {
                               description: cleanDescription,
                               actions,
                               enabled: true,
-                              is_regex: false
+                              is_regex: isRegex || r.is_regex || false,
+                              regex_case_sensitive: regexCaseSensitive || false,
                             }
                           })
                           setValidationRules(prev => [...prev.filter(r => r.category !== 'formatting'), ...formattingRulesMapped])
@@ -8195,7 +8208,7 @@ export default function DashboardPage() {
                               .select('*')
                             if (!rulesError) {
                               const formattingRulesMapped = (newRules || []).map((r: any) => {
-                                const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                                const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(r.description, r.actions)
                                 return {
                                   id: r.id,
                                   rule_name: r.name,
@@ -8206,7 +8219,8 @@ export default function DashboardPage() {
                                   description: cleanDescription,
                                   actions,
                                   enabled: true,
-                                  is_regex: false
+                                  is_regex: isRegex || r.is_regex || false,
+                                  regex_case_sensitive: regexCaseSensitive || false,
                                 }
                               })
                               setValidationRules(prev => [...prev.filter(r => r.category !== 'formatting'), ...formattingRulesMapped])

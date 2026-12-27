@@ -27,11 +27,13 @@ export async function GET() {
     }
 
     const normalizedRules = (data || []).map((rule: any) => {
-      const { cleanDescription, actions } = parseFormattingRuleMeta(rule.description, rule.actions)
+      const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(rule.description, rule.actions)
       return {
         ...rule,
         description: cleanDescription,
         actions,
+        is_regex: isRegex || rule.is_regex || false,
+        regex_case_sensitive: regexCaseSensitive || false,
       }
     })
 
@@ -48,7 +50,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing Supabase server configuration.' }, { status: 500 })
     }
 
-    const { name, description, pattern, replacement, department, actions } = await request.json()
+    const { name, description, pattern, replacement, department, actions, isRegex, regexCaseSensitive } = await request.json()
 
     if (!name || !name.trim()) {
       return NextResponse.json({ error: 'Rule name is required.' }, { status: 400 })
@@ -59,11 +61,17 @@ export async function POST(request: Request) {
     }
 
     const normalizedActions = normalizeRuleActions(actions) || ['replace', 'ignore']
+    const encodedDescWithRegex = encodeFormattingRuleDescription(
+      description?.trim() || '',
+      normalizedActions,
+      Boolean(isRegex),
+      Boolean(regexCaseSensitive)
+    )
 
     const supabase = createClient(supabaseUrl, supabaseServiceRoleKey)
     const basePayload = {
       name: name.trim(),
-      description: description?.trim() || '',
+      description: isRegex ? encodedDescWithRegex : (description?.trim() || ''),
       pattern: pattern.trim(),
       department: department?.trim() || 'all',
     }
@@ -82,7 +90,12 @@ export async function POST(request: Request) {
     // Fallback if `actions` and/or `replacement` columns do not exist yet:
     // encode `actions` safely inside `description` so it still works immediately
     if (error && (/actions/i.test(error.message || '') || /replacement/i.test(error.message || ''))) {
-      const encodedDesc = encodeFormattingRuleDescription(basePayload.description, normalizedActions)
+      const encodedDesc = encodeFormattingRuleDescription(
+        description?.trim() || '',
+        normalizedActions,
+        Boolean(isRegex),
+        Boolean(regexCaseSensitive)
+      )
       const hasReplacementErr = /replacement/i.test(error.message || '')
       const fallbackPayload: Record<string, any> = {
         ...basePayload,

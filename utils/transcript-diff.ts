@@ -7,12 +7,16 @@ export interface ExtractedTranscriptChange {
   ruleName: string
   originalText: string
   editedText: string
-  changeKind: 'replacement' | 'removal' | 'spelling_case'
+  changeKind: 'replacement' | 'removal' | 'spelling_case' | 'sentence_pattern'
   suggestedTarget: LearnedRuleTarget
   actions: ValidationRuleAction[]
   occurrences: number
   selected: boolean
   category: string
+  isRegex?: boolean
+  regexCaseSensitive?: boolean
+  exampleFrom?: string
+  exampleTo?: string
 }
 
 const MAX_TOKENS_PER_LINE_LCS = 220
@@ -78,6 +82,144 @@ function isSingleWordSpellingOrCase(orig: string, edited: string): boolean {
   return maxLen >= 3 && dist <= 2 && 1 - dist / maxLen >= 0.55
 }
 
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+interface DetectedSentencePattern {
+  ruleName: string
+  pattern: string
+  replacement: string
+  regexCaseSensitive: boolean
+  exampleFrom: string
+  exampleTo: string
+}
+
+const SHORT_AFFIRMATIVE_REPLY_BLOCKLIST =
+  'yes|no|yeah|yep|nope|okay|ok|right|sure|well|actually|maybe|please|thanks|thank\\s+you'
+
+const JOINABLE_CONJUNCTIONS = new Set([
+  'and', 'but', 'so', 'or', 'because', 'yet', 'which', 'where', 'when', 'while', 'though', 'although'
+])
+
+/**
+ * Attempts to generalize a token-level edit into a reusable sentence-structure / punctuation pattern
+ * while guarding against false positives (e.g. "Speaker 2: Right.", "Am I right?", "So, yes.").
+ */
+function detectSentenceStructurePattern(
+  origSpan: string,
+  editSpan: string,
+  prevToken?: string,
+  nextOrigTokens: string[] = []
+): DetectedSentencePattern | null {
+  const cleanOrig = origSpan.trim()
+  const cleanEdit = editSpan.trim()
+  if (!cleanOrig || !cleanEdit) return null
+
+  // 1. Tag-question join: "<word>. <Tag>?" -> "<word>, <tag>?"
+  // Example: "yours. Right?" -> "yours, right?"
+  // Excludes standalone "Speaker 2: Right." and separate clauses like "Am I right?"
+  const tagOrigMatch = cleanOrig.match(/^([a-z][a-z0-9'-]*)\.\s+([A-Z][a-z]{1,18})\?$/)
+  const tagEditMatch = cleanEdit.match(/^([a-z][a-z0-9'-]*),\s+([a-z]{2,19})\?$/)
+  if (
+    tagOrigMatch &&
+    tagEditMatch &&
+    tagOrigMatch[1].toLowerCase() === tagEditMatch[1].toLowerCase() &&
+    tagOrigMatch[2].toLowerCase() === tagEditMatch[2].toLowerCase()
+  ) {
+    const tagCap = tagOrigMatch[2]
+    const tagLower = tagEditMatch[2]
+    return {
+      ruleName: `Sentence: ". ${tagCap}?" → ", ${tagLower}?"`,
+      pattern: `(\\b[a-z][a-z0-9'-]*)\\.\\s+(${escapeRegexLiteral(tagCap)})\\?`,
+      replacement: `$1, ${tagLower}?`,
+      regexCaseSensitive: true,
+      exampleFrom: cleanOrig,
+      exampleTo: cleanEdit,
+    }
+  }
+
+  // 2. Period-to-comma conjunction join: "<word>. And" -> "<word>, and"
+  const conjOrigMatch = cleanOrig.match(/^([a-z][a-z0-9'-]*)\.\s+([A-Z][a-z]{1,15})$/)
+  const conjEditMatch = cleanEdit.match(/^([a-z][a-z0-9'-]*),\s+([a-z]{2,16})$/)
+  if (
+    conjOrigMatch &&
+    conjEditMatch &&
+    conjOrigMatch[1].toLowerCase() === conjEditMatch[1].toLowerCase() &&
+    conjOrigMatch[2].toLowerCase() === conjEditMatch[2].toLowerCase() &&
+    JOINABLE_CONJUNCTIONS.has(conjEditMatch[2])
+  ) {
+    const conjCap = conjOrigMatch[2]
+    const conjLower = conjEditMatch[2]
+    return {
+      ruleName: `Sentence: ". ${conjCap}" → ", ${conjLower}"`,
+      pattern: `(\\b[a-z][a-z0-9'-]*)\\.\\s+(${escapeRegexLiteral(conjCap)})\\s+([a-z])`,
+      replacement: `$1, ${conjLower} $3`,
+      regexCaseSensitive: true,
+      exampleFrom: cleanOrig,
+      exampleTo: cleanEdit,
+    }
+  }
+
+  // Check if this span is at the start of a sentence/turn (either first token, after [.!?], or after "Speaker X:")
+  const isAtSentenceStart =
+    !prevToken ||
+    /[.!?]$/.test(prevToken) ||
+    /:$/.test(prevToken)
+
+  // 3. Sentence-initial discourse comma removal: "So," -> "So" (when followed by a clause, NOT "So, yes.")
+  // Example: "So, is this the right thing to do?" -> "So is this the right thing to do?"
+  const commaRemOrig = cleanOrig.match(/^([A-Z][a-z]{1,15}),$/)
+  const commaRemEdit = cleanEdit.match(/^([A-Z][a-z]{1,15})$/)
+  if (
+    isAtSentenceStart &&
+    commaRemOrig &&
+    commaRemEdit &&
+    commaRemOrig[1] === commaRemEdit[1]
+  ) {
+    const word = commaRemOrig[1]
+    // Ensure the following tokens in this example aren't just a 1-word reply like "yes."
+    const firstNext = (nextOrigTokens[0] || '').toLowerCase().replace(/[.,!?]+$/, '')
+    const isShortReplyExample =
+      nextOrigTokens.length <= 1 &&
+      new RegExp(`^(?:${SHORT_AFFIRMATIVE_REPLY_BLOCKLIST})$`, 'i').test(firstNext)
+
+    if (!isShortReplyExample && nextOrigTokens.length >= 2) {
+      return {
+        ruleName: `Sentence: "${word}, ..." → "${word} ..." (except "${word}, yes.")`,
+        pattern: `(^|[.!?]\\s+|:\\s+)(${escapeRegexLiteral(word)}),\\s+(?!(?:${SHORT_AFFIRMATIVE_REPLY_BLOCKLIST})\\b(?:\\s*[.,!?]|$))([a-zA-Z])`,
+        replacement: `$1$2 $3`,
+        regexCaseSensitive: true,
+        exampleFrom: `${cleanOrig} ${nextOrigTokens.slice(0, 3).join(' ')}`.trim(),
+        exampleTo: `${cleanEdit} ${nextOrigTokens.slice(0, 3).join(' ')}`.trim(),
+      }
+    }
+  }
+
+  // 4. Sentence-initial introductory comma addition: "However" -> "However,"
+  const commaAddOrig = cleanOrig.match(/^([A-Z][a-z]{1,15})$/)
+  const commaAddEdit = cleanEdit.match(/^([A-Z][a-z]{1,15}),$/)
+  if (
+    isAtSentenceStart &&
+    commaAddOrig &&
+    commaAddEdit &&
+    commaAddOrig[1] === commaAddEdit[1] &&
+    nextOrigTokens.length >= 2
+  ) {
+    const word = commaAddOrig[1]
+    return {
+      ruleName: `Sentence: "${word} ..." → "${word}, ..."`,
+      pattern: `(^|[.!?]\\s+|:\\s+)(${escapeRegexLiteral(word)})\\s+([a-zA-Z])`,
+      replacement: `$1$2, $3`,
+      regexCaseSensitive: true,
+      exampleFrom: `${cleanOrig} ${nextOrigTokens.slice(0, 3).join(' ')}`.trim(),
+      exampleTo: `${cleanEdit} ${nextOrigTokens.slice(0, 3).join(' ')}`.trim(),
+    }
+  }
+
+  return null
+}
+
 function buildRuleName(kind: ExtractedTranscriptChange['changeKind'], orig: string, edited: string): string {
   if (kind === 'removal') {
     return `Remove "${orig.slice(0, 28)}${orig.length > 28 ? '…' : ''}"`
@@ -118,7 +260,12 @@ export function extractRulesFromTranscriptDiff(
 
   const aggregated = new Map<string, ExtractedTranscriptChange>()
 
-  const recordChange = (origSpan: string, editSpan: string) => {
+  const recordChange = (
+    origSpan: string,
+    editSpan: string,
+    prevToken?: string,
+    nextOrigTokens: string[] = []
+  ) => {
     const cleanOrig = origSpan.trim()
     const cleanEdit = editSpan.trim()
     if (!cleanOrig) return // Pure insertion has no pattern to match
@@ -128,6 +275,34 @@ export function extractRulesFromTranscriptDiff(
     const origWords = cleanOrig.split(/\s+/)
     const editWords = cleanEdit ? cleanEdit.split(/\s+/) : []
     if (origWords.length > 7 || editWords.length > 7) return
+
+    // First check if this change generalizes into a reusable sentence-structure pattern
+    const sentencePattern = detectSentenceStructurePattern(cleanOrig, cleanEdit, prevToken, nextOrigTokens)
+    if (sentencePattern) {
+      const key = `sentence_pattern::${sentencePattern.pattern}::${sentencePattern.replacement}`
+      const existing = aggregated.get(key)
+      if (existing) {
+        existing.occurrences += 1
+        return
+      }
+      aggregated.set(key, {
+        id: `diff-${aggregated.size + 1}-pattern`,
+        ruleName: sentencePattern.ruleName,
+        originalText: sentencePattern.pattern,
+        editedText: sentencePattern.replacement,
+        changeKind: 'sentence_pattern',
+        suggestedTarget: 'format_rule',
+        actions: ['replace', 'ignore'],
+        occurrences: 1,
+        selected: true,
+        category: 'formatting',
+        isRegex: true,
+        regexCaseSensitive: sentencePattern.regexCaseSensitive,
+        exampleFrom: sentencePattern.exampleFrom,
+        exampleTo: sentencePattern.exampleTo,
+      })
+      return
+    }
 
     let changeKind: ExtractedTranscriptChange['changeKind'] = 'replacement'
     let suggestedTarget: LearnedRuleTarget = 'format_rule'
@@ -192,7 +367,12 @@ export function extractRulesFromTranscriptDiff(
         let pE = 0
         for (const [aO, aE] of tokenAnchors) {
           if (aO > pO || aE > pE) {
-            recordChange(origTokens.slice(pO, aO).join(' '), editTokens.slice(pE, aE).join(' '))
+            recordChange(
+              origTokens.slice(pO, aO).join(' '),
+              editTokens.slice(pE, aE).join(' '),
+              pO > 0 ? origTokens[pO - 1] : undefined,
+              origTokens.slice(aO, aO + 4)
+            )
           }
           pO = aO + 1
           pE = aE + 1

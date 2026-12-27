@@ -66,12 +66,14 @@ export interface ValidationRule {
   description?: string
   enabled: boolean
   is_regex?: boolean
+  regex_case_sensitive?: boolean
   case_sensitive?: boolean
   actions?: ValidationRuleAction[]
 }
 
 const VALID_RULE_ACTIONS: ValidationRuleAction[] = ['replace', 'remove', 'ignore']
-const ACTIONS_META_REGEX = /\s*\[\[actions:([a-z,]+)\]\]\s*$/i
+const ACTIONS_META_REGEX = /\s*\[\[actions:([a-z,]+)\]\]\s*/gi
+const REGEX_META_REGEX = /\s*\[\[regex(?::(case))?\]\]\s*/gi
 
 export function normalizeRuleActions(raw?: unknown): ValidationRuleAction[] | undefined {
   if (!Array.isArray(raw)) return undefined
@@ -84,36 +86,58 @@ export function normalizeRuleActions(raw?: unknown): ValidationRuleAction[] | un
 export function parseFormattingRuleMeta(
   description?: string | null,
   explicitActions?: unknown
-): { cleanDescription: string; actions?: ValidationRuleAction[] } {
+): { cleanDescription: string; actions?: ValidationRuleAction[]; isRegex?: boolean; regexCaseSensitive?: boolean } {
   const rawDesc = description || ''
-  const match = rawDesc.match(ACTIONS_META_REGEX)
-  const cleanDescription = match ? rawDesc.replace(ACTIONS_META_REGEX, '').trim() : rawDesc.trim()
+  const actionsMatch = rawDesc.match(/\[\[actions:([a-z,]+)\]\]/i)
+  const regexMatch = rawDesc.match(/\[\[regex(?::(case))?\]\]/i)
+
+  const cleanDescription = rawDesc
+    .replace(ACTIONS_META_REGEX, ' ')
+    .replace(REGEX_META_REGEX, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+
+  const isRegex = Boolean(regexMatch)
+  const regexCaseSensitive = Boolean(regexMatch && regexMatch[1]?.toLowerCase() === 'case')
 
   const explicit = normalizeRuleActions(explicitActions)
   if (explicit) {
-    return { cleanDescription, actions: explicit }
+    return { cleanDescription, actions: explicit, isRegex, regexCaseSensitive }
   }
 
-  if (match && match[1]) {
+  if (actionsMatch && actionsMatch[1]) {
     const parsed = normalizeRuleActions(
-      match[1].split(',').map((s) => s.trim().toLowerCase())
+      actionsMatch[1].split(',').map((s) => s.trim().toLowerCase())
     )
     if (parsed) {
-      return { cleanDescription, actions: parsed }
+      return { cleanDescription, actions: parsed, isRegex, regexCaseSensitive }
     }
   }
 
-  return { cleanDescription, actions: undefined }
+  return { cleanDescription, actions: undefined, isRegex, regexCaseSensitive }
 }
 
 export function encodeFormattingRuleDescription(
   description: string,
-  actions?: ValidationRuleAction[]
+  actions?: ValidationRuleAction[],
+  isRegex?: boolean,
+  regexCaseSensitive?: boolean
 ): string {
-  const clean = (description || '').replace(ACTIONS_META_REGEX, '').trim()
+  const clean = (description || '')
+    .replace(ACTIONS_META_REGEX, ' ')
+    .replace(REGEX_META_REGEX, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+  const parts: string[] = []
+  if (clean) parts.push(clean)
+  if (isRegex) {
+    parts.push(regexCaseSensitive ? '[[regex:case]]' : '[[regex]]')
+  }
   const normalized = normalizeRuleActions(actions)
-  if (!normalized || normalized.length === 0) return clean
-  return clean ? `${clean} [[actions:${normalized.join(',')}]]` : `[[actions:${normalized.join(',')}]]`
+  if (normalized && normalized.length > 0) {
+    parts.push(`[[actions:${normalized.join(',')}]]`)
+  }
+  return parts.join(' ').trim()
 }
 
 // Extract Senate speakers from transcript
@@ -1433,9 +1457,8 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
     if (rule.is_regex || useCapturedGroup) {
       // Use the pattern as-is for regex mode (or for " -- " patterns)
       // For " -- " patterns, use case-sensitive matching to prevent "I -- i" false positives
-      // For other rules, always use case-insensitive matching (gi flag)
-      // The case_sensitive flag only affects the replacement case, not the matching
-      const flags = useCapturedGroup ? 'g' : 'gi'
+      // For regex_case_sensitive rules (e.g. sentence-structure patterns), preserve exact case matching
+      const flags = useCapturedGroup ? 'g' : rule.regex_case_sensitive ? 'gm' : 'gim'
       regex = new RegExp(patternToUse, flags)
     } else {
       // Escape special regex characters for literal string matching
@@ -1451,6 +1474,10 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
     let matchCount = 0
 
     while ((match = regex.exec(transcript)) !== null) {
+      if (match[0].length === 0) {
+        regex.lastIndex++
+        continue
+      }
       matchCount++
       console.log(`[applyStyleRules] Match ${matchCount}: "${match[0]}" at index ${match.index}, captured: ${match[1]}`)
       // Limit to first 10 matches per rule to avoid overwhelming
@@ -1467,7 +1494,8 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
       let suggestedCorrection: string
       if (rule.is_regex) {
         // Replace with captured groups if regex mode
-        if (rule.case_sensitive && rule.replace) {
+        const hasCaptureGroupRef = /\$\d/.test(rule.replace || '')
+        if (rule.case_sensitive && rule.replace && !hasCaptureGroupRef && !rule.regex_case_sensitive) {
           // For case-sensitive regex rules, preserve the case pattern of the original match
           const foundText = match[0]
           const replacement = rule.replace

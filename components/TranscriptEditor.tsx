@@ -759,7 +759,7 @@ export default function TranscriptEditor({
         combined = [
           ...combined,
           ...formattingRulesData.map((r: any) => {
-            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+            const { cleanDescription, actions, isRegex, regexCaseSensitive } = parseFormattingRuleMeta(r.description, r.actions)
             return {
               id: r.id,
               rule_name: r.name,
@@ -770,7 +770,8 @@ export default function TranscriptEditor({
               description: cleanDescription,
               actions,
               enabled: true,
-              is_regex: false,
+              is_regex: isRegex || r.is_regex || false,
+              regex_case_sensitive: regexCaseSensitive || false,
             }
           }),
         ]

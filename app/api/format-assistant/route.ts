@@ -202,11 +202,14 @@ export async function POST(request: Request) {
 
     const formattingRulesText = formattingRules
       .map((r: any) => {
+        const { cleanDescription, isRegex } = parseFormattingRuleMeta(r.description, r.actions)
         const actionDesc =
           r.actions?.includes('remove') && !r.replacement
             ? 'Remove it'
             : `Replace with "${r.replacement || ''}"`
-        return `- [${(r.department || 'all').toUpperCase()}] ${r.name}: "${r.pattern}" -> ${actionDesc}`
+        const descPart = cleanDescription ? ` (${cleanDescription})` : ''
+        const kindTag = isRegex ? ' [Pattern]' : ''
+        return `- [${(r.department || 'all').toUpperCase()}]${kindTag} ${r.name}: "${r.pattern}" -> ${actionDesc}${descPart}`
       })
       .join('\n')
 
