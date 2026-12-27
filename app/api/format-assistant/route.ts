@@ -37,6 +37,12 @@ async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> 
 const NOT_IN_GUIDE_MESSAGE =
   'This format is not yet in the AI Style Guide. Please ask the Senior Editor or PMHR for the correct format.'
 
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'how', 'what', 'when', 'where', 'which', 'that', 'this',
+  'format', 'formatting', 'rule', 'rules', 'guide', 'style', 'use', 'should', 'can',
+  'conference', 'senate', 'broadcast', 'podcast', 'academics', 'medical', 'earnings',
+])
+
 function buildKeywordFallbackReply(
   question: string,
   guidelines: AIStyleGuideline[],
@@ -45,22 +51,25 @@ function buildKeywordFallbackReply(
   const tokens = question
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 3)
+    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t))
 
   const scoreText = (text: string) => {
     const lower = text.toLowerCase()
     return tokens.reduce((acc, tok) => (lower.includes(tok) ? acc + 1 : acc), 0)
   }
 
-  const matchedGuidelines = guidelines
-    .map((g) => ({
-      item: g,
-      score: scoreText(`${g.title} ${g.category} ${g.rule_content} ${g.examples || ''}`),
-    }))
-    .filter((x) => x.score > 0 || tokens.length === 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 4)
-    .map((x) => x.item)
+  const matchedGuidelines =
+    tokens.length === 0
+      ? []
+      : guidelines
+          .map((g) => ({
+            item: g,
+            score: scoreText(`${g.title} ${g.category} ${g.rule_content} ${g.examples || ''}`),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 2)
+          .map((x) => x.item)
 
   if (matchedGuidelines.length === 0) {
     return `${NOT_IN_GUIDE_MESSAGE}${department && department !== 'all' ? ` (Department: ${department.toUpperCase()})` : ''}`
@@ -132,11 +141,12 @@ ${customGuidelinesText}
 
 STRICT INSTRUCTIONS:
 1. Base your answer ONLY on the Official Admin AI Style Rules above. Do NOT use outside, general, or assumed transcription rules that are not written above.
-2. Pay close attention to the requested department (${(department || 'all').toUpperCase()}). A rule marked for a specific department (e.g., SENATE) does NOT apply to a different department (e.g., CONFERENCE) unless it is marked ALL or matches the requested department.
-3. If the format, rule, or topic the user is asking about is NOT explicitly covered in the Official Admin AI Style Rules above, DO NOT guess, invent, or give generic formatting advice. Instead, reply clearly:
+2. Answer ONLY the specific question or topic the user asked about. Do NOT include, list, or append other unrelated rules from the list above (for example, if they ask about crosstalk, ONLY answer with the crosstalk rule — do NOT add speaker label rules or any other unrelated rules).
+3. Pay close attention to the requested department (${(department || 'all').toUpperCase()}). A rule marked for a specific department (e.g., SENATE) does NOT apply to a different department (e.g., CONFERENCE) unless it is marked ALL or matches the requested department.
+4. If the specific format, rule, or topic the user is asking about is NOT explicitly covered in the Official Admin AI Style Rules above, DO NOT guess, invent, or give generic formatting advice. Instead, reply clearly:
    "This format is not yet in the AI Style Guide. It's better to ask the Senior Editor or PMHR for that format."
-4. When a matching rule IS present above, provide a clear, direct answer with the exact rule and examples from the guide.
-5. If the user pastes a transcript snippet, check it ONLY against the rules listed above.`
+5. When a matching rule IS present above, give a clean, concise answer with only that rule and its examples (do not dump raw "### [DEPARTMENT - Category]" headers).
+6. If the user pastes a transcript snippet, check it ONLY against the rules listed above.`
 
     const contents: any[] = []
     if (Array.isArray(chatHistory)) {
