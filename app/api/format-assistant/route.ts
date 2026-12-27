@@ -6,7 +6,7 @@ import {
 } from '@/lib/ai-style-guidelines-store'
 import { parseFormattingRuleMeta } from '@/utils/transcript-validation'
 
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash']
+const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash']
 
 function buildKeywordFallbackReply(
   question: string,
@@ -234,8 +234,11 @@ INSTRUCTIONS:
       lastErrorMsg = errData.error?.message || lastErrorMsg
       console.warn(`Gemini API error (${model}, ${response.status}):`, lastErrorMsg)
 
-      // Try next fallback model only on 404 / model-not-found errors
-      if (response.status !== 404) {
+      // Try next fallback model on 404 or deprecated/unavailable model errors
+      if (
+        response.status !== 404 &&
+        !/no longer available|not found|deprecated|not supported/i.test(lastErrorMsg)
+      ) {
         break
       }
     }
