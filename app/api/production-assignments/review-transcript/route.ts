@@ -31,6 +31,57 @@ async function downloadTextIfExists(supabase: any, path: string): Promise<string
   return await data.text()
 }
 
+const GRADE_VERSION = 3
+
+async function resolveReviewMetaAndGrade(
+  supabase: any,
+  basePath: string
+): Promise<{ meta: any; grade: { score: number; letter: string } | null }> {
+  const metaText = await downloadTextIfExists(supabase, `${basePath}/meta.json`)
+  let meta: any = null
+  if (metaText) {
+    try { meta = JSON.parse(metaText) } catch { meta = null }
+  }
+
+  if (meta?.grade && typeof meta.grade.score === 'number' && meta.gradeVersion === GRADE_VERSION) {
+    return { meta, grade: meta.grade }
+  }
+
+  const [originalText, submittedText, editedText] = await Promise.all([
+    downloadTextIfExists(supabase, `${basePath}/original.txt`),
+    downloadTextIfExists(supabase, `${basePath}/submitted.txt`),
+    downloadTextIfExists(supabase, `${basePath}/edited.txt`),
+  ])
+
+  const resolvedOrig = originalText ?? submittedText ?? ''
+  if (!editedText || !resolvedOrig) {
+    return { meta, grade: meta?.grade || null }
+  }
+
+  const computed = computeTranscriptGrade(resolvedOrig, editedText)
+  const grade = { score: computed.score, letter: computed.letter }
+
+  // Update meta.json with current grade version so future list loads are instant
+  try {
+    const updatedMeta = {
+      ...(meta || {}),
+      grade,
+      gradeVersion: GRADE_VERSION,
+    }
+    await supabase.storage
+      .from(BUCKET)
+      .upload(
+        `${basePath}/meta.json`,
+        new Blob([JSON.stringify(updatedMeta)], { type: 'application/json;charset=utf-8' }),
+        { upsert: true, contentType: 'application/json;charset=utf-8' }
+      )
+  } catch {
+    // non-fatal
+  }
+
+  return { meta, grade }
+}
+
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url)
@@ -67,11 +118,7 @@ export async function GET(request: Request) {
           const basePath = `reviews/assignment_${id}`
           const { data: files, error } = await supabase.storage.from(BUCKET).list(basePath, { limit: 10 })
           if (!error && files && files.some((f: any) => f.name === 'edited.txt')) {
-            const metaText = await downloadTextIfExists(supabase, `${basePath}/meta.json`)
-            let meta: any = null
-            if (metaText) {
-              try { meta = JSON.parse(metaText) } catch { meta = null }
-            }
+            const { meta, grade } = await resolveReviewMetaAndGrade(supabase, basePath)
             items.push({
               reviewPath: basePath,
               assignmentId: id,
@@ -79,7 +126,7 @@ export async function GET(request: Request) {
               updatedAt: meta?.updatedAt || null,
               reviewerNote: meta?.reviewerNote || null,
               reviewedBy: meta?.reviewedBy || null,
-              grade: meta?.grade || null,
+              grade,
             })
           }
         })
@@ -98,11 +145,7 @@ export async function GET(request: Request) {
             const basePath = `${workerFolder}/${folder.name}`
             const { data: files, error } = await supabase.storage.from(BUCKET).list(basePath, { limit: 10 })
             if (!error && files && files.some((f: any) => f.name === 'edited.txt')) {
-              const metaText = await downloadTextIfExists(supabase, `${basePath}/meta.json`)
-              let meta: any = null
-              if (metaText) {
-                try { meta = JSON.parse(metaText) } catch { meta = null }
-              }
+              const { meta, grade } = await resolveReviewMetaAndGrade(supabase, basePath)
               items.push({
                 reviewPath: basePath,
                 assignmentId: null,
@@ -110,7 +153,7 @@ export async function GET(request: Request) {
                 updatedAt: meta?.updatedAt || null,
                 reviewerNote: meta?.reviewerNote || null,
                 reviewedBy: meta?.reviewedBy || null,
-                grade: meta?.grade || null,
+                grade,
               })
             }
           })
@@ -268,6 +311,7 @@ export async function POST(request: Request) {
                   score: computedGrade.score,
                   letter: computedGrade.letter,
                 },
+                gradeVersion: GRADE_VERSION,
               }),
             ],
             { type: 'application/json;charset=utf-8' }

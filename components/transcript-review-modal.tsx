@@ -174,16 +174,16 @@ export default function TranscriptReviewModal({ isOpen, onClose, assignment }: T
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
-              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Highest impact (-4 pts each)">
+              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Major error (weight 4.0)">
                 Speaker / Terms / Names: {gradeResult.breakdown.speakerTermsNames.count} (-{gradeResult.breakdown.speakerTermsNames.deduction})
               </span>
-              <span className="rounded-md border border-orange-200 bg-orange-50 px-2 py-0.5 text-orange-800" title="Standard impact (-2 pts each)">
+              <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-800" title="Major error (weight 4.0)">
                 Words / Spelling: {gradeResult.breakdown.wordSpelling.count} (-{gradeResult.breakdown.wordSpelling.deduction})
               </span>
-              <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800" title="Lower impact (-0.75 pts each)">
+              <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800" title="Minor error (weight 0.6)">
                 Punctuation: {gradeResult.breakdown.punctuation.count} (-{gradeResult.breakdown.punctuation.deduction})
               </span>
-              <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700" title="Very low impact (-0.25 pts each)">
+              <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700" title="Very low impact (weight 0.2)">
                 Paragraph Position: {gradeResult.breakdown.paragraphPosition.count} (-{gradeResult.breakdown.paragraphPosition.deduction})
               </span>
             </div>

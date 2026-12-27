@@ -853,16 +853,18 @@ export function computeTranscriptGrade(
   for (const line of diff.lines) {
     if (!line.hasChanges) continue
 
-    if (
-      line.paragraphKind === 'added_paragraph' ||
-      line.paragraphKind === 'removed_paragraph' ||
-      line.paragraphKind === 'moved_paragraph'
-    ) {
+    if (line.paragraphKind === 'moved_paragraph') {
       paragraphPosCount += 1
-      if (line.paragraphKind !== 'moved_paragraph') {
-        continue
-      }
-      // For moved_paragraph, also count any actual word/punctuation edits inside it
+      // Fall through so any actual word/punctuation edits inside the moved paragraph are still counted
+    } else if (line.paragraphKind === 'removed_paragraph') {
+      paragraphPosCount += 1
+      continue
+    } else if (line.paragraphKind === 'added_paragraph') {
+      // Untranscribed paragraph (not moved from elsewhere): count its missing words
+      const addedText = line.editedSegments.map((s) => s.text).join(' ').trim()
+      const missingWords = addedText ? addedText.split(/\s+/).length : 1
+      wordSpellingCount += missingWords
+      continue
     }
 
     // Walk inlineSegments to pair adjacent removed + added chunks
@@ -929,7 +931,7 @@ export function computeTranscriptGrade(
   const wordBaseline = Math.max(totalWords, 120)
 
   const speakerTermsDeduction = Math.round(((speakerTermsCount * 4.0) / wordBaseline) * 100 * 10) / 10
-  const wordSpellingDeduction = Math.round(((wordSpellingCount * 2.0) / wordBaseline) * 100 * 10) / 10
+  const wordSpellingDeduction = Math.round(((wordSpellingCount * 4.0) / wordBaseline) * 100 * 10) / 10
   const punctuationDeduction = Math.round(((punctuationCount * 0.6) / wordBaseline) * 100 * 10) / 10
   const paragraphPosDeduction = Math.round(((paragraphPosCount * 0.2) / wordBaseline) * 100 * 10) / 10
 
