@@ -66,7 +66,10 @@ import {
   detectFillerWords,
   detectTranscriptFormat,
   canAutoReplaceValidationIssue,
+  canRemoveValidationIssue,
+  canIgnoreValidationIssue,
   getDisplaySuggestedCorrection,
+  parseFormattingRuleMeta,
   type ValidationIssue,
   type ValidationRule,
 } from '@/utils/transcript-validation'
@@ -755,16 +758,21 @@ export default function TranscriptEditor({
       if (!formattingError && formattingRulesData) {
         combined = [
           ...combined,
-          ...formattingRulesData.map((r: any) => ({
-            id: r.id,
-            rule_name: r.name,
-            department: r.department,
-            category: 'formatting',
-            find: r.pattern,
-            replace: r.replacement || '',
-            enabled: true,
-            is_regex: false,
-          })),
+          ...formattingRulesData.map((r: any) => {
+            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+            return {
+              id: r.id,
+              rule_name: r.name,
+              department: r.department,
+              category: 'formatting',
+              find: r.pattern,
+              replace: r.replacement || '',
+              description: cleanDescription,
+              actions,
+              enabled: true,
+              is_regex: false,
+            }
+          }),
         ]
       }
       setValidationRules(combined)
@@ -1307,6 +1315,59 @@ export default function TranscriptEditor({
       sel.removeAllRanges()
       sel.addRange(range)
       document.execCommand('insertText', false, issue.suggestedCorrection)
+      clearValidationSpotlight()
+      setValidationIssues((prev) => prev.filter((i) => i.id !== issue.id))
+      if (selectedValidationIssueId === issue.id) {
+        setSelectedValidationIssueId(null)
+      }
+      handleEditorInput()
+    },
+    [clearValidationSpotlight, locateIssueRange, selectedValidationIssueId]
+  )
+
+  const handleRemoveValidationIssue = useCallback(
+    (issue: ValidationIssue) => {
+      if (!canRemoveValidationIssue(issue)) return
+      const range = locateIssueRange(issue)
+      const editor = editorRef.current
+      if (!range || !editor) {
+        setStatusMessage({
+          type: 'info',
+          text: `Could not locate "${issue.foundText}" — click Re-check to refresh issues.`,
+        })
+        return
+      }
+      const rect = range.getBoundingClientRect()
+      const editorRect = editor.getBoundingClientRect()
+      if (editor.scrollHeight > editor.clientHeight + 2) {
+        if (rect.top < editorRect.top + 20 || rect.bottom > editorRect.bottom - 20) {
+          const offsetInsideContent = rect.top - editorRect.top + editor.scrollTop
+          editor.scrollTop = Math.max(0, offsetInsideContent - editor.clientHeight / 2)
+        }
+      }
+      // Clean up one adjacent space if removing the phrase would leave a double space
+      try {
+        if (range.endContainer.nodeType === Node.TEXT_NODE) {
+          const endText = range.endContainer.textContent || ''
+          const charAfter = endText[range.endOffset]
+          const startText = range.startContainer.nodeType === Node.TEXT_NODE ? (range.startContainer.textContent || '') : ''
+          const charBefore = range.startOffset > 0 ? startText[range.startOffset - 1] : ''
+          if (charAfter === ' ' && (charBefore === ' ' || charBefore === '')) {
+            range.setEnd(range.endContainer, range.endOffset + 1)
+          }
+        }
+      } catch {}
+
+      const sel = window.getSelection()
+      if (!sel) return
+      try {
+        editor.focus({ preventScroll: true })
+      } catch {
+        editor.focus()
+      }
+      sel.removeAllRanges()
+      sel.addRange(range)
+      document.execCommand('insertText', false, '')
       clearValidationSpotlight()
       setValidationIssues((prev) => prev.filter((i) => i.id !== issue.id))
       if (selectedValidationIssueId === issue.id) {
@@ -5213,6 +5274,8 @@ export default function TranscriptEditor({
                     ? 'bg-blue-100 text-blue-700 border-blue-200'
                     : 'bg-yellow-100 text-yellow-800 border-yellow-200'
                 const canAutoReplace = canAutoReplaceValidationIssue(issue)
+                const canRemove = canRemoveValidationIssue(issue)
+                const canIgnore = canIgnoreValidationIssue(issue)
                 const displayedSuggestion = getDisplaySuggestedCorrection(issue)
 
                 return (
@@ -5260,16 +5323,30 @@ export default function TranscriptEditor({
                           Replace
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleIgnoreValidationIssue(issue.id)
-                        }}
-                        className="px-2 py-1 rounded-md bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-[10px] font-semibold transition-colors cursor-pointer"
-                      >
-                        Ignore
-                      </button>
+                      {canRemove && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRemoveValidationIssue(issue)
+                          }}
+                          className="px-2 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold transition-colors cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                      {canIgnore && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleIgnoreValidationIssue(issue.id)
+                          }}
+                          className="px-2 py-1 rounded-md bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-[10px] font-semibold transition-colors cursor-pointer"
+                        >
+                          Ignore
+                        </button>
+                      )}
                       <span className="ml-auto text-[9px] text-zinc-400">Click to locate</span>
                     </div>
                   </div>

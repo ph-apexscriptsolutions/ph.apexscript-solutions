@@ -6,7 +6,7 @@ import { supabase } from "@/utils/supabase/client"
 import { FileText, HardDrive, LogOut, Calendar, X, Pencil, Save, User, ArrowLeft, Upload, UserPlus, CreditCard, Trash2, Check, Bell, AlertCircle, Tv, Mic, Headphones, FileEdit, Newspaper, Radio, Video, BookOpen, Gavel, TrendingUp, Activity, Search, Loader2, Copy, ChevronDown, ChevronUp, ChevronRight, Building2, Eye, MessageSquare, Zap, MoreVertical, Maximize2, Minimize2, ExternalLink, Laptop, Monitor, Clock, Sparkles, ClipboardPaste, Lock, Unlock } from "lucide-react"
 import { FlagIcon } from "@/components/flag-icon"
 import TranscriptCleanup from '@/components/TranscriptCleanup'
-import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat, canAutoReplaceValidationIssue, getDisplaySuggestedCorrection } from '@/utils/transcript-validation'
+import { validateTranscript, replaceInTranscript, getHighlightClass, validationHighlightStyles, ValidationIssue, ValidationRule, Participant, extractParticipants, getValidUncommonWords, detectFillerWords, extractSenateSpeakers, detectTranscriptFormat, canAutoReplaceValidationIssue, canRemoveValidationIssue, canIgnoreValidationIssue, getDisplaySuggestedCorrection, parseFormattingRuleMeta, type ValidationRuleAction } from '@/utils/transcript-validation'
 import PriorityBroadcastModal from '@/components/priority-broadcast-modal'
 import AdminPriorityAnnouncementModal from '@/components/admin-priority-announcement-modal'
 import RevisionRequestModal from '@/components/revision-request-modal'
@@ -869,7 +869,14 @@ export default function DashboardPage() {
   const [adminNameInput, setAdminNameInput] = useState("")
   const [resolvingIssueId, setResolvingIssueId] = useState<number | null>(null)
   const [isSubmittingSolution, setIsSubmittingSolution] = useState(false)
-  const [newFormattingRule, setNewFormattingRule] = useState({ name: "", description: "", pattern: "", replacement: "", department: "all" })
+  const [newFormattingRule, setNewFormattingRule] = useState<{
+    name: string
+    description: string
+    pattern: string
+    replacement: string
+    department: string
+    actions: ValidationRuleAction[]
+  }>({ name: "", description: "", pattern: "", replacement: "", department: "all", actions: ["replace", "ignore"] })
   const [sampleTextForDetection, setSampleTextForDetection] = useState("")
   const [detectedFormats, setDetectedFormats] = useState<any[]>([])
   const [isUploadingStyleGuide, setIsUploadingStyleGuide] = useState<string | null>(null)
@@ -919,16 +926,21 @@ export default function DashboardPage() {
         
         // Add formatting rules from Admin Hub
         if (!formattingError && formattingRulesData) {
-          combinedRules = [...combinedRules, ...formattingRulesData.map((r: any) => ({
-            id: r.id,
-            rule_name: r.name,
-            department: r.department,
-            category: 'formatting',
-            find: r.pattern,
-            replace: r.replacement || '',
-            enabled: true,
-            is_regex: false
-          }))]
+          combinedRules = [...combinedRules, ...formattingRulesData.map((r: any) => {
+            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+            return {
+              id: r.id,
+              rule_name: r.name,
+              department: r.department,
+              category: 'formatting',
+              find: r.pattern,
+              replace: r.replacement || '',
+              description: cleanDescription,
+              actions,
+              enabled: true,
+              is_regex: false
+            }
+          })]
         } else if (formattingError) {
           console.log('Error loading formatting rules:', formattingError.message)
         }
@@ -7481,8 +7493,52 @@ export default function DashboardPage() {
                       value={newFormattingRule.replacement}
                       onChange={(e) => setNewFormattingRule({...newFormattingRule, replacement: e.target.value})}
                       className="w-full border border-rose-200 rounded-lg px-3 py-2 text-sm text-zinc-800 outline-none focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20 transition-all bg-white"
-                      placeholder="e.g., because"
+                      placeholder="e.g., because (leave empty if using Remove)"
                     />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-semibold text-zinc-700 mb-1.5 block">
+                      Action Buttons (shown to workers in Transcript Validator)
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      {(
+                        [
+                          { key: 'replace', label: 'Replace', hint: 'Swap with suggestion', activeCls: 'bg-emerald-600 text-white border-emerald-600 shadow-xs' },
+                          { key: 'remove', label: 'Remove', hint: 'Delete matched text', activeCls: 'bg-rose-600 text-white border-rose-600 shadow-xs' },
+                          { key: 'ignore', label: 'Ignore', hint: 'Dismiss issue', activeCls: 'bg-zinc-700 text-white border-zinc-700 shadow-xs' },
+                        ] as const
+                      ).map((opt) => {
+                        const isChecked = newFormattingRule.actions.includes(opt.key)
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => {
+                              setNewFormattingRule((prev) => {
+                                const exists = prev.actions.includes(opt.key)
+                                const next = exists
+                                  ? prev.actions.filter((a) => a !== opt.key)
+                                  : [...prev.actions, opt.key]
+                                if (next.length === 0) return prev
+                                return { ...prev, actions: next }
+                              })
+                            }}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
+                              isChecked
+                                ? opt.activeCls
+                                : 'bg-white text-zinc-600 border-zinc-300 hover:bg-zinc-50'
+                            }`}
+                            title={opt.hint}
+                          >
+                            <span>{isChecked ? '✓' : '+'}</span>
+                            <span>{opt.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <p className="text-[9px] text-zinc-500 mt-1">
+                      Workers will see the selected button(s) when this rule flags an issue.
+                    </p>
                   </div>
                   <div className="bg-green-50 border border-green-200 rounded-lg p-2">
                     <p className="text-[9px] text-green-800">
@@ -7512,19 +7568,24 @@ export default function DashboardPage() {
                           .from('formatting_rules')
                           .select('*')
                         if (!rulesError && newRules) {
-                          const formattingRulesMapped = newRules.map((r: any) => ({
-                            id: r.id,
-                            rule_name: r.name,
-                            department: r.department,
-                            category: 'formatting',
-                            find: r.pattern,
-                            replace: r.replacement || '',
-                            enabled: true,
-                            is_regex: false
-                          }))
+                          const formattingRulesMapped = newRules.map((r: any) => {
+                            const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                            return {
+                              id: r.id,
+                              rule_name: r.name,
+                              department: r.department,
+                              category: 'formatting',
+                              find: r.pattern,
+                              replace: r.replacement || '',
+                              description: cleanDescription,
+                              actions,
+                              enabled: true,
+                              is_regex: false
+                            }
+                          })
                           setValidationRules(prev => [...prev.filter(r => r.category !== 'formatting'), ...formattingRulesMapped])
                         }
-                        setNewFormattingRule({ name: "", description: "", pattern: "", replacement: "", department: "all" })
+                        setNewFormattingRule({ name: "", description: "", pattern: "", replacement: "", department: "all", actions: ["replace", "ignore"] })
                         setToastMessage('✅ Format rule added successfully')
                         setShowToast(true)
                         setTimeout(() => { setShowToast(false); setToastMessage(null) }, 3000)
@@ -7548,16 +7609,33 @@ export default function DashboardPage() {
                 ) : formattingRules.length === 0 ? (
                   <div className="text-center text-zinc-500 text-xs py-4">No formatting rules yet</div>
                 ) : (
-                  formattingRules.map((rule: any) => (
+                  formattingRules.map((rule: any) => {
+                    const { cleanDescription, actions } = parseFormattingRuleMeta(rule.description, rule.actions)
+                    const ruleActions = actions || ['replace', 'ignore']
+                    return (
                     <div key={rule.id} className="bg-white border border-rose-200 rounded-lg p-3 flex items-start justify-between gap-2">
                       <div className="flex-1">
-                        <div className="flex items-center gap-2 mb-1">
+                        <div className="flex items-center gap-2 mb-1 flex-wrap">
                           <h5 className="text-xs font-semibold text-zinc-800">{rule.name}</h5>
                           <span className="text-[9px] bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded-full capitalize">
                             {rule.department === 'all' ? 'All Departments' : rule.department}
                           </span>
+                          {ruleActions.map((act) => (
+                            <span
+                              key={act}
+                              className={`text-[9px] px-1.5 py-0.5 rounded-full font-semibold capitalize ${
+                                act === 'replace'
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : act === 'remove'
+                                  ? 'bg-red-100 text-red-700'
+                                  : 'bg-zinc-100 text-zinc-600'
+                              }`}
+                            >
+                              {act}
+                            </span>
+                          ))}
                         </div>
-                        <p className="text-[10px] text-zinc-600 mt-1">{rule.description}</p>
+                        {cleanDescription && <p className="text-[10px] text-zinc-600 mt-1">{cleanDescription}</p>}
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           <code className="text-[10px] text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded inline-block">{rule.pattern}</code>
                           {rule.replacement && (
@@ -7586,16 +7664,21 @@ export default function DashboardPage() {
                               .from('formatting_rules')
                               .select('*')
                             if (!rulesError) {
-                              const formattingRulesMapped = (newRules || []).map((r: any) => ({
-                                id: r.id,
-                                rule_name: r.name,
-                                department: r.department,
-                                category: 'formatting',
-                                find: r.pattern,
-                                replace: r.replacement || '',
-                                enabled: true,
-                                is_regex: false
-                              }))
+                              const formattingRulesMapped = (newRules || []).map((r: any) => {
+                                const { cleanDescription, actions } = parseFormattingRuleMeta(r.description, r.actions)
+                                return {
+                                  id: r.id,
+                                  rule_name: r.name,
+                                  department: r.department,
+                                  category: 'formatting',
+                                  find: r.pattern,
+                                  replace: r.replacement || '',
+                                  description: cleanDescription,
+                                  actions,
+                                  enabled: true,
+                                  is_regex: false
+                                }
+                              })
                               setValidationRules(prev => [...prev.filter(r => r.category !== 'formatting'), ...formattingRulesMapped])
                             }
                             setToastMessage('✅ Format rule deleted')
@@ -7611,7 +7694,7 @@ export default function DashboardPage() {
                         <Trash2 className="h-3 w-3" />
                       </button>
                     </div>
-                  ))
+                  )})
                 )}
               </div>
             </div>

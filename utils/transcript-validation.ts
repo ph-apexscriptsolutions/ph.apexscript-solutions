@@ -33,6 +33,8 @@ export interface ValidationProgress {
   message: string
 }
 
+export type ValidationRuleAction = 'replace' | 'remove' | 'ignore'
+
 export interface ValidationIssue {
   id: string
   category: 'style' | 'name' | 'company' | 'spelling' | 'formatting'
@@ -43,6 +45,7 @@ export interface ValidationIssue {
   line: number
   column: number
   ignored: boolean
+  actions?: ValidationRuleAction[]
 }
 
 export interface Participant {
@@ -64,6 +67,53 @@ export interface ValidationRule {
   enabled: boolean
   is_regex?: boolean
   case_sensitive?: boolean
+  actions?: ValidationRuleAction[]
+}
+
+const VALID_RULE_ACTIONS: ValidationRuleAction[] = ['replace', 'remove', 'ignore']
+const ACTIONS_META_REGEX = /\s*\[\[actions:([a-z,]+)\]\]\s*$/i
+
+export function normalizeRuleActions(raw?: unknown): ValidationRuleAction[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const filtered = raw.filter((a): a is ValidationRuleAction =>
+    typeof a === 'string' && (VALID_RULE_ACTIONS as string[]).includes(a)
+  )
+  return filtered.length > 0 ? Array.from(new Set(filtered)) : undefined
+}
+
+export function parseFormattingRuleMeta(
+  description?: string | null,
+  explicitActions?: unknown
+): { cleanDescription: string; actions?: ValidationRuleAction[] } {
+  const rawDesc = description || ''
+  const match = rawDesc.match(ACTIONS_META_REGEX)
+  const cleanDescription = match ? rawDesc.replace(ACTIONS_META_REGEX, '').trim() : rawDesc.trim()
+
+  const explicit = normalizeRuleActions(explicitActions)
+  if (explicit) {
+    return { cleanDescription, actions: explicit }
+  }
+
+  if (match && match[1]) {
+    const parsed = normalizeRuleActions(
+      match[1].split(',').map((s) => s.trim().toLowerCase())
+    )
+    if (parsed) {
+      return { cleanDescription, actions: parsed }
+    }
+  }
+
+  return { cleanDescription, actions: undefined }
+}
+
+export function encodeFormattingRuleDescription(
+  description: string,
+  actions?: ValidationRuleAction[]
+): string {
+  const clean = (description || '').replace(ACTIONS_META_REGEX, '').trim()
+  const normalized = normalizeRuleActions(actions)
+  if (!normalized || normalized.length === 0) return clean
+  return clean ? `${clean} [[actions:${normalized.join(',')}]]` : `[[actions:${normalized.join(',')}]]`
 }
 
 // Extract Senate speakers from transcript
@@ -1370,8 +1420,11 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
       }
     }
 
-    // Skip rules with empty replace pattern (but only if not using captured group)
-    if (!useCapturedGroup && (!rule.replace || rule.replace.trim() === '')) {
+    // Skip rules with empty replace pattern (unless using captured group or explicit remove/ignore-only actions)
+    const hasExplicitNonReplaceAction = Boolean(
+      rule.actions && rule.actions.some((a) => a === 'remove' || a === 'ignore')
+    )
+    if (!useCapturedGroup && (!rule.replace || rule.replace.trim() === '') && !hasExplicitNonReplaceAction) {
       console.log(`[applyStyleRules] Skipping rule with empty replace pattern: ${rule.rule_name}`)
       return
     }
@@ -1456,7 +1509,7 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
             suggestedCorrection = replacement.toLowerCase()
           }
         } else {
-          suggestedCorrection = rule.replace
+          suggestedCorrection = rule.replace || (rule.actions?.includes('remove') ? 'Remove' : 'Flagged')
         }
       }
       
@@ -1475,7 +1528,8 @@ export function applyStyleRules(transcript: string, rules: ValidationRule[]): Va
         suggestedCorrection,
         line,
         column,
-        ignored: false
+        ignored: false,
+        actions: rule.actions,
       })
     }
   })
@@ -2306,10 +2360,28 @@ export function getDisplaySuggestedCorrection(issue: ValidationIssue): string {
 
 export function canAutoReplaceValidationIssue(issue: ValidationIssue): boolean {
   if (issue.id === 'format-mismatch-warning') return false
+  if (issue.actions && issue.actions.length > 0) {
+    return issue.actions.includes('replace')
+  }
   if (issue.ruleName === 'Repeated Words') return false
   if (isFillerValidationIssue(issue)) return false
   const suggested = (issue.suggestedCorrection || '').trim()
   if (REMOVE_ONLY_INSTRUCTION_REGEX.test(suggested)) return false
+  return true
+}
+
+export function canRemoveValidationIssue(issue: ValidationIssue): boolean {
+  if (issue.id === 'format-mismatch-warning') return false
+  if (issue.actions && issue.actions.length > 0) {
+    return issue.actions.includes('remove')
+  }
+  return false
+}
+
+export function canIgnoreValidationIssue(issue: ValidationIssue): boolean {
+  if (issue.actions && issue.actions.length > 0) {
+    return issue.actions.includes('ignore')
+  }
   return true
 }
 
